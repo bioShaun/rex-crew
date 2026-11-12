@@ -83,8 +83,15 @@ runtimes.toml                                 # runtime 启动方式与能力
 name = "Executor"
 handle = "executor"            # 默认 handle，slot 可改
 runtime = "devin"
-args = []                      # 追加到 runtime 命令后；权限/模型参数由用户在这里配
+args = ["--permission-mode", "dangerous", "--model", "swe-2"]   # 追加到 runtime 命令后；权限/模型参数由用户在这里配
 prompt = "executor.md"         # 相对本文件
+
+# roles/planner.toml
+name = "Planner"
+handle = "planner"
+runtime = "pi"
+args = ["--model", "tcuni/gpt-6.1-terra"]
+prompt = "planner.md"
 
 # crews/pair.toml
 name = "pair"
@@ -114,7 +121,7 @@ command = "claude"
 | `planner` | pi | 持有用户目标；写 plan.md 与每轮 contract.md；用 `crew msg post --to executor` 派工单；执行者回报后做独立验收（冻结基线、重跑检查、核对 scope）；业务口径不清时用 `crew ask` 问人；只有它能宣布完成。 |
 | `executor` | devin | 收到工单先核对 plan 版本和 scope；行为变更先写测试并保留红灯；只改 scope 内的文件；完成或阻塞后把 report 落盘，再 `crew msg post --to planner` 一条结果；不自行扩大范围。 |
 
-默认 runtime 只是初始值，用户改 `~/.config/crew/crews/pair.toml` 即可。提示词草稿见附录 A，团队约定草稿见附录 B。
+默认启动命令（用户 2026-11-12 指定）：planner `pi --model tcuni/gpt-6.1-terra`；executor `devin --permission-mode dangerous --model swe-2`。executor 的 `dangerous` 是用户在 role 里显式写的参数，不是系统自动添加的。默认 runtime 只是初始值，用户改 `~/.config/crew/crews/pair.toml` 即可。提示词草稿见附录 A，团队约定草稿见附录 B。
 
 ## 5. mission 目录与事件日志
 
