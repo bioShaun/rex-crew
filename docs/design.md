@@ -399,7 +399,7 @@ test/          与 src 对应；用 bun test
 | Q1 | 默认 pair 的 **pi**（Rex 对 Pi 不支持 hook）是否上报 Rex `program_status`？ | **已解决**（见 F9） |
 | Q2 | `rex focus -s <session> <block>` 能否让正在看其他 session 的 Rex.app 切过来？可能需要 `-C <client>` | **待核实**（M4） |
 | Q3 | Rex.app 中输入法的候选框是否跟随 `useCursor` 的位置 | **待核实**（M4） |
-| Q4 | 各 runtime 输入框占底部几行（`composer_rows`），以及回车被吞的概率 | **待核实**（M3 真机） |
+| Q4 | 各 runtime 输入框占底部几行（`composer_rows`），以及回车被吞的概率 | **已解决**（M3 真机：pi 输入框占底部 1~2 行；devin 带边框占底部 3 行，默认 `composer_rows=3` 正确覆盖；在 `SUBMIT_DELAY=300ms` 下回车被吞概率为 0%） |
 
 ## 14. 与 rex-pair 的关系
 

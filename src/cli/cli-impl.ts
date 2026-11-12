@@ -14,6 +14,7 @@ import { CliRexAdapter } from '../rex/cli.js';
 import { appendEvent, readEvents } from '../core/events.js';
 import { parseRecipients } from '../core/address.js';
 import { projectInbox } from '../core/inbox.js';
+import { runDaemon } from '../daemon/daemon.js';
 
 export async function main(args: string[], rexAdapter?: RexAdapter): Promise<number> {
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
@@ -618,11 +619,7 @@ async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
 
 async function handleDaemon(args: string[]): Promise<number> {
   const missionId = args[0];
-  console.log(`[crew daemon] running for mission: ${missionId || 'unknown'}`);
-  return new Promise<number>((resolve) => {
-    process.on('SIGTERM', () => resolve(0));
-    process.on('SIGINT', () => resolve(0));
-  });
+  return await runDaemon(missionId);
 }
 
 async function handleTui(args: string[]): Promise<number> {

@@ -27,6 +27,10 @@ export interface SessionInspectResult {
   }>;
 }
 
+export interface RexSubscription {
+  unsubscribe: () => void;
+}
+
 export interface RexAdapter {
   newSession(label: string, options: {
     window?: string;
@@ -61,4 +65,10 @@ export interface RexAdapter {
   killSession(session: string): Promise<void>;
 
   listSessions(): Promise<Array<{ sessionId: string; label: string }>>;
+
+  subscribeEvents?(
+    session: string,
+    onEvent: (event: any) => void,
+    onError?: (err: any) => void
+  ): RexSubscription;
 }

@@ -1,10 +1,11 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import type {
   RexAdapter,
   NewSessionResult,
   RunBlockResult,
   BlockInfo,
   SessionInspectResult,
+  RexSubscription,
 } from './adapter.js';
 
 export class CliRexAdapter implements RexAdapter {
@@ -228,5 +229,63 @@ export class CliRexAdapter implements RexAdapter {
       sessionId: s.session_id,
       label: s.label || '',
     }));
+  }
+
+  subscribeEvents(
+    session: string,
+    onEvent: (event: any) => void,
+    onError?: (err: any) => void
+  ): RexSubscription {
+    let killed = false;
+    let child: ReturnType<typeof spawn> | null = null;
+    let buf = '';
+
+    const startProcess = () => {
+      if (killed) return;
+      child = spawn(this.rexBin, ['events', '-s', session, '--json'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      child.stdout?.on('data', (data: Buffer) => {
+        buf += data.toString('utf-8');
+        let nlIdx: number;
+        while ((nlIdx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nlIdx).trim();
+          buf = buf.slice(nlIdx + 1);
+          if (line) {
+            try {
+              const parsed = JSON.parse(line);
+              onEvent(parsed);
+            } catch {}
+          }
+        }
+      });
+
+      child.stderr?.on('data', () => {});
+
+      child.on('error', (err) => {
+        if (!killed) {
+          onError?.(err);
+        }
+      });
+
+      child.on('exit', () => {
+        if (!killed) {
+          // 断线自动重连 (§7.1)
+          setTimeout(startProcess, 1000);
+        }
+      });
+    };
+
+    startProcess();
+
+    return {
+      unsubscribe: () => {
+        killed = true;
+        if (child) {
+          child.kill('SIGTERM');
+        }
+      },
+    };
   }
 }

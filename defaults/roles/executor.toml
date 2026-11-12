@@ -1,5 +1,5 @@
 name = "Executor"
 handle = "executor"
 runtime = "devin"
-args = ["--permission-mode", "dangerous", "--model", "swe-2"]
+args = ["--permission-mode", "dangerous", "--model", "swe-2", "--respect-workspace-trust", "false"]
 prompt = "executor.md"

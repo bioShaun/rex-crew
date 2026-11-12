@@ -1,6 +1,6 @@
 # crew 开发与测试约定 (AGENTS.md)
 
-本项目是基于 Rex 的多 agent 协作控制台。M1 阶段交付核心库与成员侧命令，M2 阶段交付 Rex 适配层与 mission 生命周期。
+本项目是基于 Rex 的多 agent 协作控制台。M1 阶段交付核心库与成员侧命令，M2 阶段交付 Rex 适配层与 mission 生命周期，M3 阶段交付 daemon 状态与自动化消息投递。
 
 ## 1. 关键命令
 
@@ -25,15 +25,18 @@
 2. **跨进程文件锁 (flock)**：
    - Bun 原生不提供 `fs.flock` API，因此核心库 `src/core/events.ts` 使用 `bun:ffi` 加载 `libc.so.6` 的 `flock(2)` 系统调用。
    - `events.ndjson` 在写入每条事件前均获取 `LOCK_EX` 排他锁，并在写完后立即 `LOCK_UN` 解锁并关闭文件描述符。
+   - `daemon.lock` 使用非阻塞 `LOCK_EX | LOCK_NB` 保证单实例运行，避免同一个 mission 被多个 daemon 并发接管。
    - 支持并发多进程安全追加，并自带残缺尾行（incomplete trailing line）修复能力（截断至最后一个换行符）。
 
-3. **TOML 解析**：
-   - 充分利用 Bun 1.4 内置的 `Bun.TOML.parse` 能力，无需引入任何第三方 TOML npm 依赖。
+3. **时钟与时序测试 (Clock 抽象)**：
+   - 所有时序逻辑（SUBMIT_DELAY 300ms、CONFIRM_WINDOW 1500ms、starting 宽限、轮询间隔等）统一注入 `Clock` 接口。
+   - 单元测试使用 `FakeClock` 脚本化快进推进时间，测试严禁真实 sleep。
 
 4. **Rex 适配层与 FakeRex**：
    - 单元测试运行在 `FakeRexAdapter`（`src/rex/fake.ts`）上，保证测试快速且完全脱敏脱耦。
    - 真机交互通过 `CliRexAdapter`（`src/rex/cli.ts`）调用 `rex` 命令行。
    - `rex` 没有原生 `--env` 参数，采用 Unix 标准 `rex run ... -- env KEY=VAL ... <cmd>` 注入环境变量。
+   - 支持 `subscribeEvents` 长流式订阅会话事件并在断线时自动重连。
 
 5. **配置查找顺序**：
    - 内置 `defaults/` -> `~/.config/crew/` -> `<cwd>/.crew/config/`，后者按名称覆盖前者。

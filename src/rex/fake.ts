@@ -4,6 +4,7 @@ import type {
   RunBlockResult,
   BlockInfo,
   SessionInspectResult,
+  RexSubscription,
 } from './adapter.js';
 
 export interface FakeCallRecord {
@@ -36,6 +37,7 @@ export class FakeRexAdapter implements RexAdapter {
   public calls: FakeCallRecord[] = [];
   public sessions: Map<string, FakeSession> = new Map();
   private idCounter = 1;
+  private eventListeners: Map<string, Set<(event: any) => void>> = new Map();
 
   private generateId(prefix: string): string {
     const hex = (this.idCounter++).toString(16).padStart(8, '0');
@@ -240,7 +242,55 @@ export class FakeRexAdapter implements RexAdapter {
       const b = session.blocks.get(blockId);
       if (b) {
         b.programStatus = status;
+        this.emitSessionEvent(session.label, {
+          type: 'session_event',
+          payload: {
+            session_id: session.sessionId,
+            event: {
+              type: 'block_event',
+              payload: {
+                block_id: blockId,
+                name: 'program_status_changed',
+                payload: {
+                  record: status.records?.[0] || status,
+                  reason: 'report',
+                },
+              },
+            },
+          },
+        });
         return;
+      }
+    }
+  }
+
+  subscribeEvents(sessionName: string, onEvent: (event: any) => void): RexSubscription {
+    this.calls.push({ method: 'subscribeEvents', args: { session: sessionName } });
+    if (!this.eventListeners.has(sessionName)) {
+      this.eventListeners.set(sessionName, new Set());
+    }
+    const set = this.eventListeners.get(sessionName)!;
+    set.add(onEvent);
+    return {
+      unsubscribe: () => {
+        set.delete(onEvent);
+      },
+    };
+  }
+
+  emitSessionEvent(sessionName: string, event: any): void {
+    const session = this.findSession(sessionName);
+    const keys = [sessionName];
+    if (session) {
+      keys.push(session.sessionId);
+      keys.push(session.label);
+    }
+    for (const key of keys) {
+      const listeners = this.eventListeners.get(key);
+      if (listeners) {
+        for (const listener of Array.from(listeners)) {
+          listener(event);
+        }
       }
     }
   }

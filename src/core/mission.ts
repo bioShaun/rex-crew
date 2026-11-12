@@ -271,6 +271,11 @@ export async function startMission(
     label: 'crewd',
     focus: false,
     cwd,
+    env: {
+      CREW_HOME: crewHome,
+      CREW_MISSION: id,
+      PATH: process.env.PATH || '',
+    },
     command: ['crew', 'daemon', id],
   });
 
