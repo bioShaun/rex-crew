@@ -15,6 +15,7 @@ import { appendEvent, readEvents } from '../core/events.js';
 import { parseRecipients } from '../core/address.js';
 import { projectInbox } from '../core/inbox.js';
 import { runDaemon } from '../daemon/daemon.js';
+import { runTui } from '../tui/runner.js';
 
 export async function main(args: string[], rexAdapter?: RexAdapter): Promise<number> {
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
@@ -46,7 +47,7 @@ export async function main(args: string[], rexAdapter?: RexAdapter): Promise<num
       case 'daemon':
         return await handleDaemon(args.slice(1));
       case 'tui':
-        return await handleTui(args.slice(1));
+        return await handleTui(args.slice(1), rex);
       default:
         console.error(`Unknown command: ${sub}`);
         printHelp();
@@ -75,6 +76,8 @@ Usage:
   crew roster
   crew crew ls | show <name> | check <name>
   crew role ls | show <name>
+  crew daemon <id>
+  crew tui <id>
 `);
 }
 
@@ -622,12 +625,13 @@ async function handleDaemon(args: string[]): Promise<number> {
   return await runDaemon(missionId);
 }
 
-async function handleTui(args: string[]): Promise<number> {
+async function handleTui(args: string[], rexAdapter?: RexAdapter): Promise<number> {
   const missionId = args[0];
-  console.log(`[crew tui] running for mission: ${missionId || 'unknown'}`);
-  return new Promise<number>((resolve) => {
-    process.on('SIGTERM', () => resolve(0));
-    process.on('SIGINT', () => resolve(0));
-  });
+  try {
+    return await runTui({ missionId, rex: rexAdapter });
+  } catch (err: any) {
+    console.error(`Error running TUI: ${err?.message || err}`);
+    return 1;
+  }
 }
 

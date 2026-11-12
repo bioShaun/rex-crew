@@ -1,6 +1,6 @@
 # crew 开发与测试约定 (AGENTS.md)
 
-本项目是基于 Rex 的多 agent 协作控制台。M1 阶段交付核心库与成员侧命令，M2 阶段交付 Rex 适配层与 mission 生命周期，M3 阶段交付 daemon 状态与自动化消息投递。
+本项目是基于 Rex 的多 agent 协作控制台。M1 阶段交付核心库与成员侧命令，M2 阶段交付 Rex 适配层与 mission 生命周期，M3 阶段交付 daemon 状态与自动化消息投递，M4 阶段交付 console 控制台（Ink TUI：Feed、Roles、Composer、键盘交互与实时日志/Rex事件对接）。
 
 ## 1. 关键命令
 

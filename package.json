@@ -7,5 +7,14 @@
   },
   "scripts": {
     "test": "TMPDIR=$PWD/.tmp-test bun test"
+  },
+  "dependencies": {
+    "ink": "8.0.0",
+    "react": "19.3.1",
+    "string-width": "8.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "ink-testing-library": "4.0.0"
   }
 }

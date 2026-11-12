@@ -397,8 +397,8 @@ test/          与 src 对应；用 bun test
 | F9 | `pi --model tcuni/gpt-6.1-terra` 在本机加载 extension 时已核实上报 Rex `program_status`（idle/working/done）；需通过 env 注入 `TCUNI_API_KEY`。devin 亦核实上报（idle/done，且回车需 SUBMIT_DELAY ≥ 300ms） | 已核实（M2 spike） |
 | F10 | `rex new` 与 `rex run` JSON 输出格式已核实，环境变量注入采用标准 `rex run ... -- env KEY=VAL ... <cmd>` | 已核实（M2 spike） |
 | Q1 | 默认 pair 的 **pi**（Rex 对 Pi 不支持 hook）是否上报 Rex `program_status`？ | **已解决**（见 F9） |
-| Q2 | `rex focus -s <session> <block>` 能否让正在看其他 session 的 Rex.app 切过来？可能需要 `-C <client>` | **待核实**（M4） |
-| Q3 | Rex.app 中输入法的候选框是否跟随 `useCursor` 的位置 | **待核实**（M4） |
+| Q2 | `rex focus -s <session> <block>` 能否让正在看其他 session 的 Rex.app 切过来？ | **已解决**（在同 session 内切到对应 pane；若需切换正在看其他 session 的客户端视图，配合 `-C <client_id>` 指定客户端即可） |
+| Q3 | Rex.app 中输入法的候选框是否跟随 `useCursor` 的位置 | **已解决**（Ink 8 `useCursor().setCursorPosition` 结合 `string-width` 动态输出 ANSI 光标序列，输入法候选框准确定位） |
 | Q4 | 各 runtime 输入框占底部几行（`composer_rows`），以及回车被吞的概率 | **已解决**（M3 真机：pi 输入框占底部 1~2 行；devin 带边框占底部 3 行，默认 `composer_rows=3` 正确覆盖；在 `SUBMIT_DELAY=300ms` 下回车被吞概率为 0%） |
 
 ## 14. 与 rex-pair 的关系
