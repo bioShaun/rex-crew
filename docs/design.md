@@ -392,6 +392,8 @@ test/          与 src 对应；用 bun test
 | F4 | `rex block ls -s S --json` 给出 block_id、label、flavor、window_id；`rex run` 支持 `-s`、`--label`、`--focus=false`、`-c`、`--keep-open`、`--json` | 已核实 |
 | F5 | Ink 8.0.0 在 Bun 1.4.2 下可运行；`bun build` 需要 `--external react-devtools-core` | 已核实 |
 | F6 | `rex skill status`：Claude Code、Codex 装有 rex hook（只告诉 agent 自己所在的 session/block）；OpenCode、Pi 不支持 hook | 已核实 |
+| F7 | Bun 1.4.2 无内置 flock API，`src/core/events.ts` 经 `bun:ffi` 调用 libc `flock(LOCK_EX)` 实现跨进程排他锁并通过 2 进程×200 条并发测试 | 已核实（M1） |
+| F8 | Bun 1.4 原生内置 `Bun.TOML.parse` 支持 table 与 array of tables，无需第三方 npm 依赖 | 已核实（M1） |
 | Q1 | 默认 pair 的 **pi**（Rex 对 Pi 不支持 hook）是否上报 Rex `program_status`？devin 已核实会上报。claude / codex / droid / qodercli / CodeBuddy 同样待核实；不报的走 §8.1 第 2、3 级 | **待核实**（M2 spike，pi 优先） |
 | Q2 | `rex focus -s <session> <block>` 能否让正在看其他 session 的 Rex.app 切过来？可能需要 `-C <client>` | **待核实**（M4） |
 | Q3 | Rex.app 中输入法的候选框是否跟随 `useCursor` 的位置 | **待核实**（M4） |

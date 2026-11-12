@@ -1,0 +1,40 @@
+# crew 开发与测试约定 (AGENTS.md)
+
+本项目是基于 Rex 的多 agent 协作控制台。M1 阶段交付核心库与成员侧命令（不涉及 Rex 与 Daemon）。
+
+## 1. 关键命令
+
+- **运行测试**：
+  ```bash
+  bun test
+  # 或使用 package.json 定义的 script（强制设置 TMPDIR）
+  bun run test
+  ```
+- **CLI 入口**：
+  ```bash
+  ./src/cli/main.ts --help
+  ```
+
+## 2. 核心约定与安全规则
+
+1. **临时与测试文件目录**：
+   - **禁止**向系统的 `/tmp`（tmpfs）写入任何临时文件或测试产物。
+   - 所有测试临时文件统一置于项目根目录下的 `.tmp-test/`。
+   - 执行测试时必须确保环境变量 `TMPDIR=$PWD/.tmp-test`（已配置进 `package.json` 的 `test` script）。
+
+2. **跨进程文件锁 (flock)**：
+   - Bun 原生不提供 `fs.flock` API，因此核心库 `src/core/events.ts` 使用 `bun:ffi` 加载 `libc.so.6` 的 `flock(2)` 系统调用。
+   - `events.ndjson` 在写入每条事件前均获取 `LOCK_EX` 排他锁，并在写完后立即 `LOCK_UN` 解锁并关闭文件描述符。
+   - 支持并发多进程安全追加，并自带残缺尾行（incomplete trailing line）修复能力（截断至最后一个换行符）。
+
+3. **TOML 解析**：
+   - 充分利用 Bun 1.4 内置的 `Bun.TOML.parse` 能力，无需引入任何第三方 TOML npm 依赖。
+
+4. **配置查找顺序**：
+   - 内置 `defaults/` -> `~/.config/crew/` -> `<cwd>/.crew/config/`，后者按名称覆盖前者。
+
+5. **退出码规范 (§10)**：
+   - `0`：成功
+   - `1`：被拒绝或运行错误
+   - `2`：用法或引用错误（如未知 handle、参数错误）
+   - `3`：Rex server 不可达

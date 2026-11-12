@@ -1,0 +1,11 @@
+{
+  "name": "crew",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "crew": "./src/cli/main.ts"
+  },
+  "scripts": {
+    "test": "TMPDIR=$PWD/.tmp-test bun test"
+  }
+}

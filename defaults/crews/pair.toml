@@ -1,0 +1,9 @@
+name = "pair"
+description = "Planner 规划与独立验收，Executor 在工单范围内实施"
+conventions = "pair.md"
+
+[[slot]]
+role = "planner"
+
+[[slot]]
+role = "executor"

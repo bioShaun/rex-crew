@@ -1,0 +1,5 @@
+name = "Planner"
+handle = "planner"
+runtime = "pi"
+args = ["--model", "tcuni/gpt-6.1-terra"]
+prompt = "planner.md"

@@ -1,0 +1,1 @@
+这个 crew 是 Planner 与 Executor 的两人循环。crew 消息是协调和验收的记录。Planner 派单，Executor 实施并回报，Planner 独立验收；不通过就收窄下一轮。同一时间同一 cwd 只有一个写入者：Executor 实施期间 Planner 只读。所有改动留在工作区，除非目标明确授权 git 操作。人的消息优先：收到后先回复人，再继续。重活按本机 slot 规则提交，临时文件不放 `/tmp`。

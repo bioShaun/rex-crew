@@ -1,0 +1,8 @@
+[pi]
+command = "pi"
+
+[devin]
+command = "devin"
+
+[claude]
+command = "claude"

@@ -1,0 +1,5 @@
+name = "Executor"
+handle = "executor"
+runtime = "devin"
+args = ["--permission-mode", "dangerous", "--model", "swe-2"]
+prompt = "executor.md"

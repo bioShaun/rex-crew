@@ -1,0 +1,496 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { loadConfig, validateCrew } from '../core/config.js';
+import { findMission } from '../core/mission.js';
+import { appendEvent, readEvents } from '../core/events.js';
+import { parseRecipients } from '../core/address.js';
+import { projectInbox } from '../core/inbox.js';
+
+export async function main(args: string[]): Promise<number> {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
+    printHelp();
+    return 0;
+  }
+
+  const sub = args[0];
+
+  try {
+    switch (sub) {
+      case 'crew':
+        return await handleCrew(args.slice(1));
+      case 'role':
+        return await handleRole(args.slice(1));
+      case 'roster':
+        return await handleRoster(args.slice(1));
+      case 'brief':
+        return await handleBrief(args.slice(1));
+      case 'msg':
+        return await handleMsg(args.slice(1));
+      case 'ask':
+        return await handleAsk(args.slice(1));
+      case 'answer':
+        return await handleAnswer(args.slice(1));
+      default:
+        console.error(`Unknown command: ${sub}`);
+        printHelp();
+        return 2;
+    }
+  } catch (err: any) {
+    console.error(err.message || String(err));
+    return 1;
+  }
+}
+
+function printHelp() {
+  console.log(`crew - Rex-based multi-agent collaboration console
+
+Usage:
+  crew msg post [--to <handle>]... [--file <path>] [--report <path>] [text]
+  crew msg read [--all] [--since <seq>] [--from <handle>]
+  crew ask "question" --choice <A> --choice <B> ...
+  crew answer <qid> <choice> [--note <text>]
+  crew brief
+  crew roster
+  crew crew ls | show <name> | check <name>
+  crew role ls | show <name>
+`);
+}
+
+// ------------------- crew crew ... -------------------
+async function handleCrew(args: string[]): Promise<number> {
+  const op = args[0];
+  const bundle = loadConfig();
+
+  if (op === 'ls') {
+    for (const [name, cfg] of bundle.crews.entries()) {
+      console.log(`${name.padEnd(16)} ${cfg.description || ''}`);
+    }
+    return 0;
+  }
+
+  if (op === 'show') {
+    const name = args[1];
+    if (!name) {
+      console.error('Usage: crew crew show <name>');
+      return 2;
+    }
+    const crew = bundle.crews.get(name);
+    if (!crew) {
+      console.error(`Crew "${name}" not found.`);
+      return 1;
+    }
+    console.log(`Name:        ${crew.name}`);
+    console.log(`Description: ${crew.description}`);
+    console.log(`Conventions: ${crew.conventions}`);
+    console.log('Slots:');
+    for (const slot of crew.slot) {
+      console.log(`  - role: ${slot.role}, handle: ${slot.handle || '(default)'}, runtime: ${slot.runtime || '(default)'}`);
+      if (slot.args) console.log(`    args: ${slot.args.join(' ')}`);
+    }
+    return 0;
+  }
+
+  if (op === 'check') {
+    const name = args[1];
+    if (!name) {
+      console.error('Usage: crew crew check <name>');
+      return 2;
+    }
+    try {
+      const resolved = validateCrew(name, bundle);
+      console.log(`OK: Crew "${resolved.name}" is valid (${resolved.members.length} members).`);
+      return 0;
+    } catch (err: any) {
+      console.error(`Error: ${err.message}`);
+      return 1;
+    }
+  }
+
+  console.error(`Unknown crew subcommand: ${op}`);
+  return 2;
+}
+
+// ------------------- crew role ... -------------------
+async function handleRole(args: string[]): Promise<number> {
+  const op = args[0];
+  const bundle = loadConfig();
+
+  if (op === 'ls') {
+    for (const [name, cfg] of bundle.roles.entries()) {
+      console.log(`${name.padEnd(16)} (runtime: ${cfg.runtime}, default handle: ${cfg.handle})`);
+    }
+    return 0;
+  }
+
+  if (op === 'show') {
+    const name = args[1];
+    if (!name) {
+      console.error('Usage: crew role show <name>');
+      return 2;
+    }
+    const role = bundle.roles.get(name);
+    if (!role) {
+      console.error(`Role "${name}" not found.`);
+      return 1;
+    }
+    console.log(`Name:    ${role.name}`);
+    console.log(`Handle:  ${role.handle}`);
+    console.log(`Runtime: ${role.runtime}`);
+    console.log(`Args:    ${(role.args || []).join(' ')}`);
+    console.log(`Prompt:  ${role.prompt}`);
+    return 0;
+  }
+
+  console.error(`Unknown role subcommand: ${op}`);
+  return 2;
+}
+
+// ------------------- crew roster -------------------
+async function handleRoster(args: string[]): Promise<number> {
+  const missionFlagIdx = args.indexOf('--mission');
+  const missionId = missionFlagIdx !== -1 ? args[missionFlagIdx + 1] : undefined;
+  const ctx = findMission({ missionId });
+
+  if (!fs.existsSync(ctx.rosterPath)) {
+    console.error(`Roster not found at ${ctx.rosterPath}`);
+    return 1;
+  }
+
+  const roster = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+  const currentHandle = process.env.CREW_HANDLE;
+
+  console.log(`Mission: ${ctx.id} (${ctx.title})`);
+  console.log('Roster:');
+  for (const m of roster.members) {
+    const isCurrent = m.handle === currentHandle ? ' (you)' : '';
+    console.log(`  @${m.handle}${isCurrent} - ${m.role} [${m.runtime}]`);
+  }
+  return 0;
+}
+
+// ------------------- crew brief -------------------
+async function handleBrief(args: string[]): Promise<number> {
+  const missionFlagIdx = args.indexOf('--mission');
+  const missionId = missionFlagIdx !== -1 ? args[missionFlagIdx + 1] : undefined;
+  const ctx = findMission({ missionId });
+  const handle = process.env.CREW_HANDLE;
+
+  if (handle) {
+    const briefPath = path.join(ctx.membersDir, handle, 'brief.md');
+    if (fs.existsSync(briefPath)) {
+      console.log(fs.readFileSync(briefPath, 'utf-8'));
+      return 0;
+    }
+  }
+
+  // Fallback: show goal and roster
+  console.log(`Mission: ${ctx.id} (${ctx.title})`);
+  if (fs.existsSync(ctx.goalPath)) {
+    console.log('\n--- Goal ---\n' + fs.readFileSync(ctx.goalPath, 'utf-8'));
+  }
+  return 0;
+}
+
+// ------------------- crew msg ... -------------------
+async function handleMsg(args: string[]): Promise<number> {
+  const sub = args[0];
+  if (sub === 'post') {
+    return await handleMsgPost(args.slice(1));
+  } else if (sub === 'read') {
+    return await handleMsgRead(args.slice(1));
+  } else {
+    console.error(`Unknown msg subcommand: ${sub}`);
+    return 2;
+  }
+}
+
+async function handleMsgPost(args: string[]): Promise<number> {
+  let missionId: string | undefined;
+  let reportPath: string | undefined;
+  let filePath: string | undefined;
+  const explicitTo: string[] = [];
+  const textParts: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--mission') {
+      missionId = args[++i];
+    } else if (arg === '--to') {
+      explicitTo.push(args[++i]);
+    } else if (arg === '--report') {
+      reportPath = args[++i];
+    } else if (arg === '--file') {
+      filePath = args[++i];
+    } else {
+      textParts.push(arg);
+    }
+  }
+
+  let body = textParts.join(' ').trim();
+  if (filePath) {
+    if (!fs.existsSync(filePath)) {
+      console.error(`File not found: ${filePath}`);
+      return 2;
+    }
+    body = fs.readFileSync(filePath, 'utf-8').trim();
+  }
+
+  if (!body) {
+    console.error('Error: Empty message body.');
+    return 2;
+  }
+
+  const ctx = findMission({ missionId });
+  let knownHandles: string[] = [];
+  if (fs.existsSync(ctx.rosterPath)) {
+    try {
+      const roster = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+      knownHandles = roster.members.map((m: any) => m.handle);
+    } catch {}
+  }
+
+  let recipients: string[];
+  try {
+    recipients = parseRecipients(body, explicitTo.length > 0 ? explicitTo : undefined, knownHandles);
+  } catch (err: any) {
+    console.error(`Error: ${err.message}`);
+    return 2;
+  }
+
+  const from = process.env.CREW_HANDLE || 'human';
+  const attrs: any = {};
+  if (reportPath) {
+    attrs.report = reportPath;
+  }
+
+  const event = appendEvent(ctx.eventsPath, {
+    type: 'message',
+    from,
+    to: recipients,
+    body,
+    attrs: Object.keys(attrs).length > 0 ? attrs : undefined,
+  });
+
+  const dest = recipients.length > 0 ? recipients.map((r) => `@${r}`).join(', ') : 'all';
+  console.log(`[#${event.seq}] @${from} -> ${dest}: ${body.slice(0, 80)}`);
+  return 0;
+}
+
+async function handleMsgRead(args: string[]): Promise<number> {
+  let isAll = false;
+  let sinceSeq: number | undefined;
+  let fromHandle: string | undefined;
+  let missionId: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--all') {
+      isAll = true;
+    } else if (arg === '--since') {
+      sinceSeq = parseInt(args[++i], 10);
+    } else if (arg === '--from') {
+      fromHandle = args[++i];
+    } else if (arg === '--mission') {
+      missionId = args[++i];
+    }
+  }
+
+  const ctx = findMission({ missionId });
+  const handle = process.env.CREW_HANDLE || 'human';
+  const events = readEvents(ctx.eventsPath);
+
+  let joinedSeq = 0;
+  if (fs.existsSync(ctx.rosterPath)) {
+    try {
+      const roster = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+      const me = roster.members.find((m: any) => m.handle === handle);
+      if (me && typeof me.joined_seq === 'number') {
+        joinedSeq = me.joined_seq;
+      }
+    } catch {}
+  }
+
+  // §5.3: --since / --from 只用于查看，不确认
+  if (sinceSeq !== undefined || fromHandle !== undefined) {
+    let filtered = events.filter((e) => e.type === 'message' || e.type === 'answer');
+    if (sinceSeq !== undefined) {
+      filtered = filtered.filter((e) => e.seq >= sinceSeq!);
+    }
+    if (fromHandle !== undefined) {
+      filtered = filtered.filter((e) => e.from === fromHandle);
+    }
+
+    if (filtered.length === 0) {
+      console.log('No messages matching filter.');
+      return 0;
+    }
+
+    for (const e of filtered) {
+      const toStr = (e as any).to?.length ? (e as any).to.map((t: string) => `@${t}`).join(', ') : 'all';
+      console.log(`[#${e.seq}] ${e.ts} @${e.from} -> ${toStr}\n  ${(e as any).body || ''}`);
+    }
+    return 0;
+  }
+
+  const proj = projectInbox(events, handle, joinedSeq);
+
+  if (isAll) {
+    // --all: 打印加入以来全部 crew 消息，同样只确认已打印的收件
+    if (proj.allInboxMessages.length === 0) {
+      console.log('No messages.');
+      return 0;
+    }
+
+    for (const msg of proj.allInboxMessages) {
+      const toStr = msg.to.length ? msg.to.map((t) => `@${t}`).join(', ') : 'all';
+      console.log(`[#${msg.seq}] @${msg.from} -> ${toStr}\n  ${msg.body}`);
+      if (msg.attrs?.report) {
+        console.log(`  Report: ${msg.attrs.report}`);
+      }
+    }
+
+    const lastSeq = proj.allInboxMessages[proj.allInboxMessages.length - 1].seq;
+    appendEvent(ctx.eventsPath, {
+      type: 'inbox_read',
+      from: handle,
+      up_to: lastSeq,
+    });
+    return 0;
+  }
+
+  // Default: unread messages
+  if (proj.unread.length === 0) {
+    console.log('No unread messages.');
+    if (proj.otherMessages.length > 0) {
+      console.log('\n--- Recent messages between other members ---');
+      for (const other of proj.otherMessages) {
+        console.log(`  [#${other.seq}] @${other.from} -> ${other.to.map((t) => `@${t}`).join(', ')}: ${other.preview}`);
+      }
+    }
+    return 0;
+  }
+
+  for (const msg of proj.unread) {
+    const toStr = msg.to.length ? msg.to.map((t) => `@${t}`).join(', ') : 'all';
+    console.log(`[#${msg.seq}] @${msg.from} -> ${toStr}\n  ${msg.body}`);
+    if (msg.attrs?.report) {
+      console.log(`  Report: ${msg.attrs.report}`);
+    }
+  }
+
+  if (proj.otherMessages.length > 0) {
+    console.log('\n--- Recent messages between other members ---');
+    for (const other of proj.otherMessages) {
+      console.log(`  [#${other.seq}] @${other.from} -> ${other.to.map((t) => `@${t}`).join(', ')}: ${other.preview}`);
+    }
+  }
+
+  // Flush stdout before confirming read
+  const lastUnreadSeq = proj.unread[proj.unread.length - 1].seq;
+  appendEvent(ctx.eventsPath, {
+    type: 'inbox_read',
+    from: handle,
+    up_to: lastUnreadSeq,
+  });
+
+  return 0;
+}
+
+// ------------------- crew ask -------------------
+async function handleAsk(args: string[]): Promise<number> {
+  let missionId: string | undefined;
+  const choices: string[] = [];
+  const textParts: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--choice') {
+      choices.push(args[++i]);
+    } else if (arg === '--mission') {
+      missionId = args[++i];
+    } else {
+      textParts.push(arg);
+    }
+  }
+
+  const question = textParts.join(' ').trim();
+  if (!question) {
+    console.error('Usage: crew ask "question" --choice <A> --choice <B> ...');
+    return 2;
+  }
+
+  const ctx = findMission({ missionId });
+  const from = process.env.CREW_HANDLE || 'human';
+
+  const event = appendEvent(ctx.eventsPath, {
+    type: 'question',
+    from,
+    body: question,
+    choices,
+  });
+
+  console.log(`[#${event.seq}] Question #${event.qid} posted: "${question}"`);
+  if (choices.length > 0) {
+    console.log(`Choices: ${choices.map((c, idx) => `[${idx + 1}] ${c}`).join('  ')}`);
+  }
+  return 0;
+}
+
+// ------------------- crew answer -------------------
+async function handleAnswer(args: string[]): Promise<number> {
+  let missionId: string | undefined;
+  let note: string | undefined;
+  const positional: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--note') {
+      note = args[++i];
+    } else if (arg === '--mission') {
+      missionId = args[++i];
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  if (positional.length < 2) {
+    console.error('Usage: crew answer <qid> <choice> [--note <text>]');
+    return 2;
+  }
+
+  const qid = parseInt(positional[0], 10);
+  const choiceInput = positional[1];
+
+  const ctx = findMission({ missionId });
+  const events = readEvents(ctx.eventsPath);
+  const questionEvent = events.find((e) => e.type === 'question' && (e.qid === qid || e.seq === qid));
+
+  if (!questionEvent) {
+    console.error(`Question #${qid} not found.`);
+    return 1;
+  }
+
+  // Resolve choice (by 1-based index or matching text)
+  let resolvedChoice = choiceInput;
+  const choices = (questionEvent as any).choices;
+  if (Array.isArray(choices) && choices.length > 0) {
+    const num = parseInt(choiceInput, 10);
+    if (!isNaN(num) && num >= 1 && num <= choices.length) {
+      resolvedChoice = choices[num - 1];
+    } else if (!choices.includes(choiceInput)) {
+      console.error(`Invalid choice "${choiceInput}". Available: ${choices.map((c, i) => `[${i + 1}] ${c}`).join(', ')}`);
+      return 2;
+    }
+  }
+
+  appendEvent(ctx.eventsPath, {
+    type: 'answer',
+    from: 'human',
+    qid,
+    choice: resolvedChoice,
+    note,
+  });
+
+  console.log(`Answered Question #${qid} with: "${resolvedChoice}"${note ? ` (${note})` : ''}`);
+  return 0;
+}
