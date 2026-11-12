@@ -7,7 +7,7 @@
   },
   "scripts": {
     "test": "TMPDIR=$PWD/.tmp-test bun test",
-    "build": "bun build src/cli/main.ts --compile --external react-devtools-core --outfile dist/crew"
+    "build": "bun run scripts/build.ts"
   },
   "dependencies": {
     "ink": "8.0.0",

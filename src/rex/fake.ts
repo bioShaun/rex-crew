@@ -59,6 +59,7 @@ export class FakeRexAdapter implements RexAdapter {
   async newSession(label: string, options: {
     window?: string;
     cwd?: string;
+    env?: Record<string, string>;
     command: string[];
     keepOpen?: boolean;
   }): Promise<NewSessionResult> {

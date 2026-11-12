@@ -263,6 +263,11 @@ export async function startMission(
   const sessionRes = await rex.newSession(sessionLabel, {
     window: 'console',
     cwd,
+    env: {
+      CREW_HOME: crewHome,
+      CREW_MISSION: id,
+      PATH: process.env.PATH || '',
+    },
     command: ['crew', 'tui', id],
   });
 

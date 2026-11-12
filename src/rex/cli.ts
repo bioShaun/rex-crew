@@ -39,6 +39,14 @@ export class CliRexAdapter implements RexAdapter {
     return res.stdout || '';
   }
 
+  private prependEnv(command: string[], env?: Record<string, string>): string[] {
+    if (!env || Object.keys(env).length === 0) {
+      return command;
+    }
+    const entries = Object.entries(env).map(([k, v]) => `${k}=${v}`);
+    return ['env', ...entries, ...command];
+  }
+
   formatRunArgs(session: string, options: {
     label?: string;
     focus?: boolean;
@@ -62,23 +70,15 @@ export class CliRexAdapter implements RexAdapter {
       args.push('--keep-open');
     }
     args.push('--json');
-    args.push('--');
+    args.push('--', ...this.prependEnv(options.command, options.env));
 
-    const cmdWithEnv: string[] = [];
-    if (options.env && Object.keys(options.env).length > 0) {
-      cmdWithEnv.push('env');
-      for (const [k, v] of Object.entries(options.env)) {
-        cmdWithEnv.push(`${k}=${v}`);
-      }
-    }
-    cmdWithEnv.push(...options.command);
-
-    return [...args, ...cmdWithEnv];
+    return args;
   }
 
   async newSession(label: string, options: {
     window?: string;
     cwd?: string;
+    env?: Record<string, string>;
     command: string[];
     keepOpen?: boolean;
   }): Promise<NewSessionResult> {
@@ -93,7 +93,7 @@ export class CliRexAdapter implements RexAdapter {
       args.push('--keep-open');
     }
     args.push('--json');
-    args.push('--', ...options.command);
+    args.push('--', ...this.prependEnv(options.command, options.env));
 
     const out = this.run(args);
     const parsed = JSON.parse(out);

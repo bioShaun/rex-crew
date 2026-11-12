@@ -35,6 +35,7 @@ export interface RexAdapter {
   newSession(label: string, options: {
     window?: string;
     cwd?: string;
+    env?: Record<string, string>;
     command: string[];
     keepOpen?: boolean;
   }): Promise<NewSessionResult>;
