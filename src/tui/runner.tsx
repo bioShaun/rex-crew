@@ -15,6 +15,15 @@ export interface MissionAppProps {
   onExit?: () => void;
 }
 
+function readRosterFile(rosterPath: string): any[] {
+  try {
+    const r = JSON.parse(fs.readFileSync(rosterPath, 'utf-8'));
+    return Array.isArray(r.members) ? r.members : [];
+  } catch {
+    return [];
+  }
+}
+
 export function MissionApp({ context, rex, onExit }: MissionAppProps) {
   const adapter = useRef<RexAdapter>(rex || new CliRexAdapter()).current;
 
@@ -31,19 +40,10 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
 
   const rexSessionId = missionData.rex_session_id || `crew-${context.id}`;
 
-  const rosterMembers = useRef<any[]>(
-    (() => {
-      try {
-        const r = JSON.parse(fs.readFileSync(context.rosterPath, 'utf-8'));
-        return r.members || [];
-      } catch {
-        return [];
-      }
-    })()
-  ).current;
-
   const lastProcessedSeq = useRef<number>(0);
+  const ephemeralIdRef = useRef<number>(-1);
   const questionMap = useRef<Map<number, FeedItem>>(new Map());
+  const liveStatusRef = useRef<Map<string, { state?: RunState; msg?: string; runtime?: string }>>(new Map());
 
   // Function to convert raw events into feed items and update state
   const parseEventsToFeed = (events: CrewEvent[]): FeedItem[] => {
@@ -114,17 +114,33 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
     return items;
   };
 
-  const initialEvents = useRef<CrewEvent[]>(readEvents(context.eventsPath)).current;
+  const buildMembersSnapshot = (events: CrewEvent[], prevMembers: Member[] = []): Member[] => {
+    const rosterList = readRosterFile(context.rosterPath);
+    const prevByHandle = new Map(prevMembers.map((m) => [m.handle, m]));
 
-  // Build initial members
-  const [members, setMembers] = useState<Member[]>(() =>
-    rosterMembers.map((rm) => {
-      const proj = projectInbox(initialEvents, rm.handle, rm.joined_seq || 0);
-      let currentDelivery: Delivery = 'idle';
-      let currentState: RunState = 'idle';
-      let currentMsg = '';
+    // Fallback: if roster.json has no members yet, build from member_joined events
+    const baseList: any[] =
+      rosterList.length > 0
+        ? rosterList
+        : events
+            .filter((e): e is Extract<CrewEvent, { type: 'member_joined' }> => e.type === 'member_joined')
+            .map((e) => ({
+              handle: e.handle,
+              role: e.role,
+              runtime: e.runtime,
+              block_id: e.block_id,
+              joined_seq: e.seq,
+            }));
 
-      for (const e of initialEvents) {
+    return baseList.map((rm) => {
+      const prev = prevByHandle.get(rm.handle);
+      const blockId = rm.block_id || prev?.block || '';
+      const proj = projectInbox(events, rm.handle, rm.joined_seq || 0);
+      let currentDelivery: Delivery = prev?.delivery || 'idle';
+      let currentState: RunState = prev?.state || 'idle';
+      let currentMsg = prev?.msg || '';
+
+      for (const e of events) {
         if (e.type === 'delivery' && e.handle === rm.handle) {
           currentDelivery = e.state as Delivery;
         } else if (e.type === 'member_status' && e.handle === rm.handle) {
@@ -133,20 +149,23 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
         }
       }
 
+      const live = blockId ? liveStatusRef.current.get(blockId) : undefined;
       return {
         handle: rm.handle,
         role: rm.role,
-        runtime: rm.runtime,
-        block: rm.block_id,
-        state: currentState,
-        msg: currentMsg,
+        runtime: live?.runtime || rm.runtime,
+        block: blockId,
+        state: live?.state || currentState,
+        msg: live?.msg !== undefined ? live.msg : currentMsg,
         unread: proj.unread.length,
         delivery: currentDelivery,
         joinedSeq: rm.joined_seq || 0,
-      };
-    })
-  );
+      } as Member;
+    });
+  };
 
+  const initialEvents = useRef<CrewEvent[]>(readEvents(context.eventsPath)).current;
+  const [members, setMembers] = useState<Member[]>(() => buildMembersSnapshot(initialEvents));
   const [feed, setFeed] = useState<FeedItem[]>(() => parseEventsToFeed(initialEvents));
 
   // Function to process events and update feed & members
@@ -157,44 +176,30 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
       setFeed((prev) => [...prev, ...newItems]);
     }
 
-    // Recompute members' unread counts and latest delivery states
-    setMembers((prevMembers) => {
-      return prevMembers.map((m) => {
-        const proj = projectInbox(events, m.handle, (m as any).joinedSeq || 0);
-        let currentDelivery = m.delivery;
-        let currentState = m.state;
-        let currentMsg = m.msg;
-
-        for (const e of events) {
-          if (e.type === 'delivery' && e.handle === m.handle) {
-            currentDelivery = e.state as Delivery;
-          } else if (e.type === 'member_status' && e.handle === m.handle) {
-            if (e.state) currentState = e.state as RunState;
-            if (e.msg !== undefined) currentMsg = e.msg;
-          }
-        }
-
-        return {
-          ...m,
-          unread: proj.unread.length,
-          delivery: currentDelivery,
-          state: currentState,
-          msg: currentMsg,
-        };
-      });
-    });
+    setMembers((prevMembers) => buildMembersSnapshot(events, prevMembers));
   };
 
   useEffect(() => {
     // 1. Initial read
-    const initialEvents = readEvents(context.eventsPath);
-    processNewEvents(initialEvents);
+    const latestEvents = readEvents(context.eventsPath);
+    processNewEvents(latestEvents);
 
-    // 2. Poll/watch events file
+    // 2. Poll/watch events file & roster changes
     const interval = setInterval(() => {
       const currentEvents = readEvents(context.eventsPath);
-      if (currentEvents.length > 0 && currentEvents[currentEvents.length - 1].seq > lastProcessedSeq.current) {
-        processNewEvents(currentEvents);
+      const rosterLen = readRosterFile(context.rosterPath).length;
+      const latestSeq = currentEvents.length > 0 ? currentEvents[currentEvents.length - 1].seq : 0;
+      if (latestSeq > lastProcessedSeq.current || rosterLen > 0) {
+        if (latestSeq > lastProcessedSeq.current) {
+          processNewEvents(currentEvents);
+        } else {
+          setMembers((prev) => {
+            if (prev.length !== rosterLen) {
+              return buildMembersSnapshot(currentEvents, prev);
+            }
+            return prev;
+          });
+        }
       }
     }, 300);
 
@@ -207,23 +212,32 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
           if (be?.type === 'block_event' && be.payload?.name === 'program_status_changed') {
             const blockId = be.payload.block_id;
             const rec = be.payload.payload?.record || {};
+            const liveState = rec.state as RunState | undefined;
+            const liveMsg = rec.msg as string | undefined;
+            const liveRuntime = rec.app as string | undefined;
+            liveStatusRef.current.set(blockId, {
+              state: liveState,
+              msg: liveMsg,
+              runtime: liveRuntime,
+            });
             setMembers((prev) =>
               prev.map((m) => {
                 if (m.block === blockId) {
                   return {
                     ...m,
-                    state: (rec.state as RunState) || m.state,
-                    msg: rec.msg !== undefined ? rec.msg : m.msg,
-                    runtime: rec.app || m.runtime,
+                    state: liveState || m.state,
+                    msg: liveMsg !== undefined ? liveMsg : m.msg,
+                    runtime: liveRuntime || m.runtime,
                   };
                 }
                 return m;
               })
             );
+            const ephId = ephemeralIdRef.current--;
             setFeed((prev) => [
               ...prev,
               {
-                id: ++lastProcessedSeq.current,
+                id: ephId,
                 ts: new Date(),
                 kind: 'system',
                 from: 'crew',

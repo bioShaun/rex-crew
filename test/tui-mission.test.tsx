@@ -104,6 +104,82 @@ describe('M4 Console TUI 真实 Mission 对接集成测试 (design.md §9, §12)
     unmount();
   });
 
+  it('MissionApp 支持挂载后异步写入 roster.json 且 Rex 状态事件不阻塞后续日志消息', async () => {
+    const ctx = createMissionDir({
+      title: '异步花名册同步测试',
+      crewName: 'pair',
+      goal: '验证启动时序与 seq 隔离',
+      crewHome: tmpRoot,
+      skipMemberJoinedEvents: true,
+    });
+
+    // 模拟 mission start 第 3 步先拉起 TUI，此时 roster.json 为空
+    fs.writeFileSync(ctx.rosterPath, JSON.stringify({ members: [] }, null, 2));
+
+    const fakeRex = new FakeRexAdapter();
+    const sessionRes = await fakeRex.newSession(`crew-${ctx.id}`, { command: ['sh'] });
+
+    const { lastFrame, unmount } = render(<MissionApp context={ctx} rex={fakeRex} />);
+    await tick(50);
+    expect(lastFrame() || '').toContain('0 名成员');
+
+    // 第 5 步：写入成员和 roster.json
+    const blockPlanner = await fakeRex.runBlock(sessionRes.sessionId, { label: 'planner', command: ['pi'] });
+    const blockExecutor = await fakeRex.runBlock(sessionRes.sessionId, { label: 'executor', command: ['devin'] });
+    const ev1 = appendEvent(ctx.eventsPath, {
+      type: 'member_joined',
+      handle: 'planner',
+      role: 'Planner',
+      runtime: 'pi',
+      block_id: blockPlanner.blockId,
+    });
+    const ev2 = appendEvent(ctx.eventsPath, {
+      type: 'member_joined',
+      handle: 'executor',
+      role: 'Executor',
+      runtime: 'devin',
+      block_id: blockExecutor.blockId,
+    });
+    fs.writeFileSync(
+      ctx.rosterPath,
+      JSON.stringify(
+        {
+          members: [
+            { handle: 'planner', role: 'Planner', runtime: 'pi', block_id: blockPlanner.blockId, joined_seq: ev1.seq },
+            { handle: 'executor', role: 'Executor', runtime: 'devin', block_id: blockExecutor.blockId, joined_seq: ev2.seq },
+          ],
+        },
+        null,
+        2
+      )
+    );
+
+    await tick(350);
+    const frameSynced = lastFrame() || '';
+    expect(frameSynced).toContain('2 名成员');
+    expect(frameSynced).toContain('planner');
+    expect(frameSynced).toContain('executor');
+
+    // 连续推送多次 Rex 状态变化事件，不应污染 events.ndjson 的 lastProcessedSeq
+    fakeRex.setBlockProgramStatus(blockPlanner.blockId, { state: 'working', msg: 'Step 1', app: 'pi' });
+    fakeRex.setBlockProgramStatus(blockPlanner.blockId, { state: 'idle', msg: 'Ready 1', app: 'pi' });
+    fakeRex.setBlockProgramStatus(blockExecutor.blockId, { state: 'working', msg: 'Step 2', app: 'devin' });
+    await tick(50);
+
+    // 随后写入一条真实的 events.ndjson 消息（seq 仅比 ev2 大 1）
+    appendEvent(ctx.eventsPath, {
+      type: 'message',
+      from: 'planner',
+      to: ['executor'],
+      body: '不会被Rex事件顶掉的真实消息',
+    });
+
+    await tick(350);
+    expect(lastFrame() || '').toContain('不会被Rex事件顶掉的真实消息');
+
+    unmount();
+  });
+
   it('CLI crew tui 在任务不存在时返回错误退出码 1', async () => {
     const code = await main(['tui', 'non-existent-mission-id-999999']);
     expect(code).toBe(1);
