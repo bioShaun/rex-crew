@@ -1,0 +1,15 @@
+{
+  "name": "crew-tui-prototype",
+  "private": true,
+  "description": "PROTOTYPE — throwaway. Answers: does the crew TUI layout/interaction feel right inside Rex, and can Rex program_status events drive the roles panel?",
+  "type": "module",
+  "scripts": {
+    "proto": "bun tui-proto.tsx",
+    "proto:rex": "bun tui-proto.tsx --rex"
+  },
+  "dependencies": {
+    "ink": "8.0.0",
+    "react": "19.3.1",
+    "string-width": "8.3.0"
+  }
+}

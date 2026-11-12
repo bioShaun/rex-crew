@@ -1,0 +1,428 @@
+# crew：基于 Rex 的多 agent 协作控制台 — 设计文档
+
+版本 v0.1 · 2026-11-12 · 状态：待实现
+参考：[Runner](https://github.com/yicheng47/runner)（本地浅克隆 `/project/tmp/ref/runner`，重点 `docs/tech/mission-message-delivery.md`、`docs/guide/concepts/{missions,roles,crews}.md`）；现有人工协议 `/public/scripts/tc-skills/skills/rex-pair/SKILL.md`。
+原型：`prototype/tui-proto.tsx`（一次性代码，见 §9.4）。
+
+**给实现者**：§1–§5 每个里程碑都要读；§6–§9 在做到对应里程碑时读；§12 列出每个里程碑的交付与验收，§13 是已核实事实和待核实项。凡是 §13 标"待核实"的行为，先写一个小 spike 核实，再按结果实现，并把结论回写 §13。
+
+---
+
+## 1. 目标与非目标
+
+**目标**：在 Rex 里用一条命令拉起一组 agent，它们通过一个程序化的消息总线协作；人在一个 TUI 控制台里看全部消息、回答问题、看每个成员状态，并一键跳到任意成员的终端。把 rex-pair 里靠提示词约束的机械规则（两步提交、capture 复核、ACK/STATUS 文件、终态监听）搬进代码。
+
+**非目标**（本阶段不做）：
+- 自己实现 PTY 或终端渲染：Rex 负责。
+- 自动建 worktree、自动隔离写目录：与 Runner 一致，由人或 goal 自行约定。
+- 恢复 agent 的历史会话（各 runtime 的 resume 参数不同）：列入后续。
+- 远程/多机：Rex 已有远程能力，本工具只在 Rex server 本机运行。
+
+## 2. 术语与身份
+
+系统里**只有两类身份**：
+
+| 身份 | 说明 |
+|---|---|
+| `human` | 坐在控制台前的人。事件里 `from: "human"`。不是成员，没有收件箱；成员通过广播或 `crew ask` 触达人。 |
+| member | 一个 agent 进程，占一个 Rex block，有唯一 `handle`。 |
+
+Planner、Executor、Reviewer 等都是**角色（role）**，由用户自定义，不是系统身份；系统代码里不得出现针对某个 handle 或角色名的分支。
+
+| 术语 | 定义 |
+|---|---|
+| role | 可复用的 agent 配置：名称、默认 handle、runtime、命令参数、角色提示词。 |
+| crew | 可复用的团队模板：若干 slot（每个 slot 引用一个 role 并给出 crew 内唯一 handle，可覆盖 runtime/参数）+ 团队约定（conventions）。 |
+| mission | crew 的一次运行：一个目标（goal）、一份花名册（roster）、一个事件日志、一个 Rex session。启动时快照 crew，之后改 crew 不影响运行中的 mission。 |
+| handle | 成员在 mission 内的名字，`^[a-z0-9][a-z0-9_-]*$`，`human`、`all`、`crew` 保留。 |
+| event | `events.ndjson` 里的一行 JSON，是唯一事实来源。 |
+| inbox | 由事件日志投影出的某成员未读消息集合。 |
+| notice | daemon 敲进成员终端的一行提示，只含计数和命令，不含正文。 |
+| daemon | 每个 mission 一个的常驻进程，负责投递和状态汇总。 |
+| console | TUI 控制台。纯客户端：只读日志、经核心库写日志、调用 Rex 跳转。 |
+
+**第一阶段默认 crew 是 `pair`（planner + executor）**，见 §4.3。配置格式从第一天起就支持 N 个成员；后续扩展其他组合只需新增配置文件，不改代码。
+
+## 3. 总体架构
+
+```
+┌──────────────── Rex session  "crew-<mission-id>" ────────────────┐
+│ window "console"   crew tui <mission>          ← 人在这里          │
+│ window "crewd"     crew daemon <mission>       (不聚焦)            │
+│ window "<handle>"  <agent 命令>  × N           ← 每个成员一个窗口   │
+└───────────────────────────────────────────────────────────────────┘
+          │ 读/写                       │ rex events / send / capture / focus
+          ▼                             ▼
+   <mission dir>/events.ndjson     Rex server (PTY、屏幕、program_status)
+          ▲
+          │ crew msg post / read / ask（成员在自己的 pane 里调用）
+```
+
+- **一个 mission 对应一个 Rex session**（方案 A）。在 Rex.app 里切窗口标签即可看各成员；结束时 `rex kill` 一次清干净。
+- **console 不承担投递**：关掉或崩溃都不影响协作，重开即可（Runner 的 app/runnerd 分离原则）。
+- **daemon 每个 mission 一个**，用 `daemon.lock`（flock）保证单实例；崩溃后重启从日志重建全部状态。
+- 三个程序共用同一个二进制 `crew` 和同一个核心库（事件、收件箱、配置），事件 schema 只定义一处。
+- 所有对 Rex 的调用都经过 `src/rex/` 适配层（Rex 版本 0.0.x，API revision 9，接口可能变）。测试用 FakeRex 替换。
+
+## 4. 角色与 crew 配置
+
+### 4.1 查找顺序
+
+后者覆盖前者（按名称）：内置 `defaults/` → `~/.config/crew/` → `<cwd>/.crew/config/`。目录结构：
+
+```
+roles/<name>.toml       roles/<name>.md      # 角色定义 + 角色提示词
+crews/<name>.toml       crews/<name>.md      # crew 定义 + 团队约定
+runtimes.toml                                 # runtime 启动方式与能力
+```
+
+### 4.2 schema
+
+```toml
+# roles/executor.toml
+name = "Executor"
+handle = "executor"            # 默认 handle，slot 可改
+runtime = "devin"
+args = []                      # 追加到 runtime 命令后；权限/模型参数由用户在这里配
+prompt = "executor.md"         # 相对本文件
+
+# crews/pair.toml
+name = "pair"
+description = "Planner 规划与独立验收，Executor 在工单范围内实施"
+conventions = "pair.md"
+[[slot]]
+role = "planner"
+[[slot]]
+role = "executor"
+# handle = "exec"  runtime = "droid"  args = [...]   ← slot 级覆盖示例
+
+# runtimes.toml（内置至少提供 pi、devin；其余按需添加）
+[pi]
+command = "pi"
+[devin]
+command = "devin"
+[claude]
+command = "claude"
+```
+
+校验（`crew crew check <name>` 与 `mission start` 都执行）：至少 1 个 slot；handle 唯一且合法、不用保留字；role、runtime 可解析；runtime 命令在 PATH 中。**不自动添加任何权限放宽参数**：要不要用 bypass 模式，由用户写进 role 或 slot 的 `args`。
+
+### 4.3 默认 crew `pair`
+
+| slot | 默认 runtime | 职责（提示词要点） |
+|---|---|---|
+| `planner` | pi | 持有用户目标；写 plan.md 与每轮 contract.md；用 `crew msg post --to executor` 派工单；执行者回报后做独立验收（冻结基线、重跑检查、核对 scope）；业务口径不清时用 `crew ask` 问人；只有它能宣布完成。 |
+| `executor` | devin | 收到工单先核对 plan 版本和 scope；行为变更先写测试并保留红灯；只改 scope 内的文件；完成或阻塞后把 report 落盘，再 `crew msg post --to planner` 一条结果；不自行扩大范围。 |
+
+默认 runtime 只是初始值，用户改 `~/.config/crew/crews/pair.toml` 即可。提示词草稿见附录 A，团队约定草稿见附录 B。
+
+## 5. mission 目录与事件日志
+
+### 5.1 位置与布局
+
+数据根 `CREW_HOME`，默认 `<cwd>/.crew/`。之所以放在 cwd 下：被沙箱限制的 agent 通常只能写工作区，`crew msg post` 要能写日志。Git 项目启动时把 `.crew/` 写进 `.git/info/exclude`；不要让质量门禁扫描它。
+
+```
+<CREW_HOME>/missions/<mission-id>/      # mission-id = YYYYMMDD-HHMM-<slug>，沿用 rex-pair task-id 格式
+  mission.json        # id、title、cwd、crew 快照、rex session id、created_at
+  roster.json         # 成员：handle、role、runtime、command、block_id、window_id、joined_seq
+  goal.md             # 人写的目标原文
+  events.ndjson
+  daemon.lock
+  members/<handle>/brief.md   # 角色提示词 + 团队约定 + 花名册 + goal + 协议（crew brief 的输出）
+  artifacts/          # 约定给 contract.md / report.md 等的落盘位置，由角色自己管理
+```
+
+### 5.2 事件信封
+
+```json
+{"seq":42,"ts":"2026-11-12T23:28:01.123+08:00","type":"message","from":"planner","to":["executor"],"body":"...","attrs":{}}
+```
+
+- `seq`：在持有排他 flock 的情况下读取最后一条完整行得到 `last.seq + 1`，严格递增，同时用作事件 id。
+- 写入：`flock(LOCK_EX)` → 修复残缺尾行（截断到最后一个 `\n`）→ 写一行 → 解锁。不要求 fsync。
+- 读取：跳过畸形的完整行（记录诊断信息）；残缺尾行等补全。
+
+| type | 关键字段 | 进收件箱 |
+|---|---|---|
+| `mission_started` | title, crew, goal_path | 否 |
+| `member_joined` / `member_left` | handle, role, runtime, block_id | 否 |
+| `message` | from, to[], body, attrs.report? | 是 |
+| `question` | from, qid(=seq), body, choices[] | 否（显示给人） |
+| `answer` | from=human, qid, choice, note? → 以 message 形式进提问者收件箱 | 是（提问者） |
+| `inbox_read` | from=handle, up_to(seq) | 否（信号） |
+| `delivery` | handle, state, reason | 否（信号，daemon 只在状态变化时写） |
+| `member_status` | handle, state, msg, source | 否（信号，daemon 节流写入，供 console 回放） |
+| `mission_state` | state | 否（信号） |
+
+### 5.3 收件箱规则（照搬 Runner）
+
+- 显式 `--to` 优先；否则文本开头连续的 `@handle`（可带 `:` 或 `,`）定址；都没有就是广播。句中的 `@` 不算定址。未知 handle 报错。
+- 收件箱 = 其他人发出、`to` 为空或包含自己的 `message`/`answer`。**自己发的广播不进自己的收件箱。** 中途加入的成员从 `joined_seq` 之后算起。
+- `crew msg read`：打印未读，再附最多 10 行"其他成员间往来"摘要；flush 成功后追加 `inbox_read{up_to: 本次打印的最后一条收件 seq}`。读取过程中新到的消息不算已读。
+- `--all`：打印加入以来全部 crew 消息，同样只确认已打印的收件。`--since` / `--from` 只用于查看，**不确认**。
+- 已读水位只前进不后退；重复、过期或非法的 `up_to` 忽略。
+
+## 6. 成员侧协议
+
+成员以环境变量识别身份：`CREW_HOME`、`CREW_MISSION`、`CREW_HANDLE`，`PATH` 前置 crew 的 bin 目录。成员只需会这些命令：
+
+```
+crew brief                          # 读角色、约定、花名册、目标和本协议（首条 notice 让它先跑这个）
+crew msg read [--all]               # 收到 [crew] notice 时运行；读取即确认
+crew msg post [--to h]... "text"    # 或 --file <path>；可带 --report <path>
+crew ask "问题" --choice A --choice B   # 需要人决定时；提问后结束本轮
+crew roster                         # 查看成员与状态
+```
+
+`crew brief` 输出里写给 agent 的协议规则（措辞以正面指令为主）：
+1. 看到 `[crew] ... run: crew msg read` 就运行 `crew msg read`。
+2. 完成一项任务或别人在等的交接时，用 `crew msg post` 发**一条**结果：做了什么、关键验证、还需要谁做什么，然后结束本轮。
+3. 在等队友且没有独立工作时，直接结束本轮；daemon 会在有新消息时唤醒你。
+4. 只发有内容的消息；"收到""待命"这类回执由 `msg read` 的确认替代。
+5. 要人做决定用 `crew ask`；不要冒充其他成员。
+
+## 7. 投递（daemon）
+
+### 7.1 输入
+
+- 日志尾随：inotify（`fs.watch`）提示变化，加 500 ms 兜底读取；每批读完再统一计算各成员未读数（同一批里"读 A、收 B"不能丢 B 的唤醒）。
+- 成员状态：`rex events -s <session> --json` 中的 `program_status_changed`（§13 F2），断线自动重连；启动和重连时对每个成员 `rex block call ... program_status` 取一次快照。
+- 定时对账：每 30 s。
+
+### 7.2 就绪判定
+
+| readiness | 条件 | 行为 |
+|---|---|---|
+| `starting` | 刚启动，未见过 idle，且未超过 10 s 宽限加 2 s 安静 | 等 |
+| `busy` | Rex 状态 `working` | 等这一轮结束（**第一阶段所有 runtime 都只在空闲时投递**；Claude Code 忙时排队是后续优化） |
+| `leftover` | 我们上一条 notice 仍留在输入框里 | 不再敲新 notice；只允许补回车（§7.4） |
+| `ready` | Rex 状态 `idle`/`done`；或没有 Rex 状态的 runtime 输出安静 ≥ 3 s | 可以尝试投递 |
+| `gone` | block 不存在或进程已退出 | 保留积压，在 console 标红 |
+
+人在成员 pane 里打草稿：第一阶段无法观测，和 Runner 一样"未知不阻塞"。这一风险在 §13 记录。
+
+### 7.3 一次投递
+
+1. 重读未读数，为 0 则放弃。
+2. 记录投递前快照：Rex 状态、`rex capture --trim` 的最后 6 行。
+3. `rex send` 一行 ASCII 文本：`[crew] 2 new messages - run: crew msg read`。全 ASCII，避免各 TUI 的输入法或字宽问题；正文永不进 argv。
+4. 等 `SUBMIT_DELAY`，再 `rex send-key enter`。
+5. 在 `CONFIRM_WINDOW` 内收集证据：
+   - **confirmed**：状态变为 `working`，或 notice 从底部区域消失且没有新出现在输入行。
+   - **unsubmitted**：notice 仍在底部输入区域、状态没变 → 立即补发**一次** `enter`；仍残留就进入 `leftover`，写 `delivery{state:"unsubmitted"}`。
+   - **unverified**：证据不明确 → 保留积压，等下一次 idle 事件或退避后再试。
+6. 任何结果都**不**改变已读状态；只有成员 `crew msg read` 才会清掉积压。
+
+| 常量 | 初值 | 来源 |
+|---|---|---|
+| `SUBMIT_DELAY` | 300 ms | rex-pair 实战发现紧贴的回车会被吞（Runner Unix 用 80 ms），可配置 |
+| `CONFIRM_WINDOW` | 1.5 s | Runner |
+| `REDELIVERY_INTERVAL` | 30 s | Runner |
+| `REDELIVERY_BACKOFF` | 120 s | Runner：同一积压两次尝试的最小间隔 |
+| `HOLD_WARN_AFTER` | 120 s | 有未读且一直投不出去时，写一次 `delivery{state:"stuck"}` |
+
+### 7.4 残留与重试
+
+- 有 `leftover` 时，后续只补回车，不再敲文本。每条 notice 合计最多补 2 次回车（含 §7.3 第 5 步那一次），且只在 `ready` 时补；仍残留就保持 `leftover`，等人去按回车。
+- 成员 `msg read` 清空积压时，取消所有等待中的尝试。
+- 判断"notice 是否残留"只看屏幕底部区域。每个 runtime 可在 `runtimes.toml` 配 `composer_rows`（默认 3）；聊天记录里回显的同一行文字不能算残留。
+
+## 8. 状态
+
+### 8.1 成员状态来源（优先级）
+
+1. Rex `program_status`（已核实可用于 devin，且能报出 kimi-code 的 app 名；其余 runtime 待核实，§13 Q1）。
+2. crew 自己的 hook（后续）：给不报 Rex 状态的 runtime 配 `crew hook report working|idle`。
+3. 输出安静兜底。
+
+### 8.2 mission 状态
+
+`needs_you`（有未回答的 question，或有成员在等审批）> `failed`（成员进程异常退出）> `working`（有成员 busy 或有未读积压）> `settled`（全员空闲满 30 s，且无未读、无待答问题）> `ended`（没有成员在运行）。daemon 在状态变化时写 `mission_state`，console 在标题栏显示。
+
+## 9. console（TUI）
+
+### 9.1 布局（以原型为准）
+
+```
+ crew · <title>  <STATE>  · N 名成员
+╭ feed ─────────────────────────────╮╭ Roles ──────────────╮
+│ 时间 发送者 → 收件人                │││ ● executor  devin   ││
+│   正文（缩进、自动换行）             │││ 在工单范围内实施     ││
+│ ╭ ❓ 问你 ───────────────────────╮ │││ working · Thinking  ││
+│ │ 问题 / [1] A  [2] B / 已回答…   │ │││ 未读 1 · 排队(忙)    ││
+│ ╰────────────────────────────────╯ │││ 最近 r001 ready → … ││
+│ 灰色：系统行  红色：投递告警        ││╰─────────────────────╯│
+╰────────────────────────────────────╯│ ↑↓ 选择 · Enter 跳到  │
+╭ composer ──────────────────────────╮│                      │
+│› @executor 只改 src/ 下的文件       ││                      │
+╰────────────────────────────────────╯╰──────────────────────╯
+ 状态栏：焦点、快捷键、提示
+```
+
+### 9.2 交互
+
+| 焦点 | 按键 | 行为 |
+|---|---|---|
+| 全局 | Tab / Shift+Tab | composer → roles → feed 循环切换（composer 中光标前是 `@前缀` 时，Tab 补全 handle） |
+| 全局 | PgUp / PgDn | 滚动 feed；离开底部后暂停跟随，End 回到底部 |
+| composer | Enter | 发送。定址规则同 §5.3；以 `/a <n> [附注]` 开头时回答最近一个未答问题 |
+| composer | ←→ Ctrl+A/E/U、Backspace | 行内编辑 |
+| roles | ↑↓、Enter | 选成员；Enter 执行 `rex focus -s <session> <block>` 跳到它的窗口 |
+| feed | ↑↓、End | 逐行滚动、回到底部 |
+
+### 9.3 数据
+
+- console 用核心库尾随 `events.ndjson` 渲染 feed，并自己算各成员的未读数；投递状态和 mission 状态读 daemon 写的信号事件。
+- 成员实时状态直接订阅 `rex events`（和原型一样），不依赖 daemon。
+- 发消息和回答问题调用核心库，以 `from:"human"` 追加。
+- 中文输入法：用 Ink 8 的 `useCursor().setCursorPosition`，把真实光标放到 composer 的插入点（x 用 `string-width` 计算）。
+
+### 9.4 原型
+
+`prototype/` 下是一次性代码，用来回答"布局与交互是否合适""Rex 事件能否驱动角色卡片"。不要把它当成实现的起点直接扩展：实现时按 §11 的模块重新组织，可以复用其中的组件写法。
+
+```
+cd prototype && bun install
+bun tui-proto.tsx                 # 模拟 mission，默认 crew pair（planner + executor）
+bun tui-proto.tsx --crew trio     # 模拟一个 3 角色的自定义 crew（后续扩展示例）
+bun tui-proto.tsx --rex <session> # 实时：把某个 Rex session 的每个 block 显示成卡片
+```
+
+已在 Rex 的 pane 里跑通：渲染、feed 自动跟随、`@` 补全、中文文本（经 `rex send` 输入）、`/a` 回答、`--rex` 模式收到实时 `program_status_changed`。**还没验证**：Rex.app 上真实输入法的候选框位置、`rex focus` 能否让 Rex.app 切到对应窗口、小于 24 行终端时的角色区（目前直接截断）。这三项是 M4 的验收项。
+
+## 10. CLI 参考
+
+```
+crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [-q|--json]
+crew mission ls | show <id> [--json] | stop <id> | attach <id>    # attach = rex focus 到 console
+crew msg post | read | (同 §6)          # 在 mission 外使用需 --mission <id>；人默认以 human 身份发送
+crew ask | answer <qid> <n> [--note t]
+crew brief | roster
+crew crew ls | show <name> | check <name>
+crew role ls | show <name>
+crew daemon <mission>                   # 一般由 mission start 拉起
+crew tui <mission>
+```
+
+退出码沿用 Runner：`0` 成功；`1` 被拒绝或运行错误；`2` 用法或引用错误；`3` Rex server 不可达。
+
+`mission start` 的步骤：
+1. 校验 crew。
+2. 建目录，写 mission.json、goal.md、各成员的 brief.md。
+3. `rex new crew-<id> --window console -c <cwd> -- crew tui <id>`。session 标签不用 `:`，避免和 Rex 的 `session:<uuid>` ID 格式混淆。
+4. `rex run -s <session> --label crewd --focus=false -- crew daemon <id>`。
+5. 对每个 slot 执行 `rex run -s <session> --label <handle> --focus=false -c <cwd> -- env CREW_...=... <command> <args...>`，把 block_id 写进 roster，追加 `member_joined`。
+6. daemon 在各成员第一次 `ready` 时投递首条 notice：`[crew] you are @<handle> in mission <id> - run: crew brief`。
+
+## 11. 技术栈与代码结构
+
+- **Bun 1.4 + TypeScript + Ink 8.0.0 + React 19.3.1**，精确锁定版本。`bunfig.toml` 设 `minimumReleaseAge = 604800`（7 天）。
+- 发布：`bun build --compile --external react-devtools-core`。Ink 会可选地 import devtools，不加 external 打包会失败（§13 F5）。
+
+```
+src/core/      events.ts（追加/尾随/seq）inbox.ts（投影、已读水位）address.ts config.ts（role/crew/runtime 加载与校验）mission.ts
+src/rex/       adapter.ts（接口）cli.ts（调用 rex 命令的实现）fake.ts（测试用：脚本化状态与屏幕）
+src/daemon/    router.ts readiness.ts delivery.ts status.ts
+src/tui/       App.tsx Feed.tsx RoleCard.tsx Composer.tsx
+src/cli/       main.ts（子命令分发）
+defaults/      roles/ crews/ runtimes.toml
+test/          与 src 对应；用 bun test
+```
+
+**测试注意**：`/tmp` 是 tmpfs，测试和临时文件不得写到那里。测试统一用项目下的 `.tmp-test/`（加入 ignore），运行时设 `TMPDIR` 指向它。
+
+## 12. 里程碑与验收
+
+每个涉及行为变更的里程碑都要求：**先只写测试并运行，在报告里贴出失败输出**（失败原因必须是缺少该行为，而不是语法或导入错误），再写实现并贴出通过输出。缺少红灯输出不予验收。
+
+### M1 核心库与成员命令（不碰 Rex）
+交付：`core/*`、`crew msg post|read`、`crew ask|answer`、`crew brief|roster`、`crew crew|role ls|show|check`、默认配置 `pair`。
+验收（全部为自动测试）：
+- 并发追加：2 个进程各追加 200 条，结果 400 行全部可解析，`seq` 为 1..400 且无重复。
+- 残缺尾行：人为写入半行后再追加，半行被修复，新事件可读。
+- §5.3 每条定址和已读规则各至少一个用例：显式 `--to` 优先、句首连续 `@`、句中 `@` 不定址、未知 handle 报错、广播不进自己收件箱、`--since/--from` 不确认、过期 `up_to` 不回退水位、读取期间新到的消息仍为未读。
+- 配置：覆盖顺序、slot 覆盖、每条校验失败各有可读的报错。
+完成标准：上面的用例全部列在报告里，并附红灯和绿灯输出。
+
+### M2 Rex 适配层与 mission 生命周期
+交付：`rex/cli.ts`、`rex/fake.ts`、`mission start|ls|show|stop|attach`。
+验收：
+- 适配层的单元测试跑在 FakeRex 上。
+- 真机冒烟：在 `/project/tmp/crew-smoke/<日期>/` 新建目录，用最便宜的模型配置启动 `pair`；session、窗口、标签、环境变量正确；`stop` 后成员窗口关闭，日志保留。
+- 冒烟只操作自己创建的 session，结束后 `rex kill` 掉。
+完成标准：报告附 `rex session inspect --json` 摘要和 `events.ndjson` 前 10 行。
+
+### M3 daemon 投递
+交付：`daemon/*`。
+验收：
+- FakeRex 脚本覆盖 §7.2 的每个 readiness，以及 §7.3 的 confirmed / unsubmitted→补一次回车 / unverified 三种结果。
+- 另覆盖：成员 busy 时到达的消息在 idle 后投递恰好一次；leftover 期间不敲第二条文本；`msg read` 清空积压后取消等待中的尝试；daemon 重启后从日志恢复积压；单实例锁生效。
+- 真机冒烟：human → planner → executor → planner 走完一轮，全程没人碰成员 pane。
+完成标准：报告列出每个场景对应的测试名，附真机 feed 截取。
+
+### M4 console
+交付：`tui/*`，对接真实日志、daemon 信号和 Rex 事件。
+验收：
+- 组件测试（`ink-testing-library` 或等价方案，版本须满足 7 天规则）覆盖：消息定址显示、问题卡片的未答和已答、投递告警、卡片状态颜色。
+- 在 Rex.app 里由人工完成并截图：中文输入法候选框位置正确、Enter 跳到成员窗口、24 行和 50 行终端下都能用。
+完成标准：附截图，并把 §13 Q2、Q3 的结论回写本文档。
+
+### M5 收尾
+交付：mission 状态计算与 `settled`、`mission show` 显示 RECENT WARNINGS、单二进制构建、`crew --help` 完整。
+验收：settled 在全员空闲 30 s 后出现，任何新消息都会打破它；编译出的二进制在干净 PATH 下能跑完 M3 的冒烟。
+
+### 后续（不在本阶段）
+更多 crew 组合的默认模板（如 planner + executor + reviewer）；为不报 Rex 状态的 runtime 加 hook；Claude Code 忙时投递；把 mission 状态回报给外部 chat（`--report-to <block>`）；`crew baseline` / `crew scope-check`（rex-pair 的只读哈希和越界检查）；恢复成员的历史会话。
+
+## 13. 已核实事实与待核实项
+
+| # | 内容 | 状态 |
+|---|---|---|
+| F1 | `rex block call -s S -b B program_status` → `{"records":[{"state":"working","app":"devin","effective_app":"devin","msg":"Thinking","updated_at":...,"owner":{"pid":..,"name":"devin"}}]}` | 已核实 2026-11-12 |
+| F2 | `rex events -s S --json` 推送 `{"type":"session_event","payload":{"session_id":..,"event":{"type":"block_event","payload":{"block_id":..,"name":"program_status_changed","payload":{"record":{...},"reason":"report"}}}}}` | 已核实（原型 `--rex` 模式实收） |
+| F3 | 已观察到的 state 取值：`working`、`idle`；rex-pair 文档记有 `done`。实现时把 `idle`/`done` 都当作空闲 | 已核实（部分） |
+| F4 | `rex block ls -s S --json` 给出 block_id、label、flavor、window_id；`rex run` 支持 `-s`、`--label`、`--focus=false`、`-c`、`--keep-open`、`--json` | 已核实 |
+| F5 | Ink 8.0.0 在 Bun 1.4.2 下可运行；`bun build` 需要 `--external react-devtools-core` | 已核实 |
+| F6 | `rex skill status`：Claude Code、Codex 装有 rex hook（只告诉 agent 自己所在的 session/block）；OpenCode、Pi 不支持 hook | 已核实 |
+| Q1 | 默认 pair 的 **pi**（Rex 对 Pi 不支持 hook）是否上报 Rex `program_status`？devin 已核实会上报。claude / codex / droid / qodercli / CodeBuddy 同样待核实；不报的走 §8.1 第 2、3 级 | **待核实**（M2 spike，pi 优先） |
+| Q2 | `rex focus -s <session> <block>` 能否让正在看其他 session 的 Rex.app 切过来？可能需要 `-C <client>` | **待核实**（M4） |
+| Q3 | Rex.app 中输入法的候选框是否跟随 `useCursor` 的位置 | **待核实**（M4） |
+| Q4 | 各 runtime 输入框占底部几行（`composer_rows`），以及回车被吞的概率 | **待核实**（M3 真机） |
+
+## 14. 与 rex-pair 的关系
+
+| rex-pair 条目 | 在 crew 里 |
+|---|---|
+| §3 两步提交、capture 复核、四种提交状态、补发回车 | daemon §7，agent 不再关心 |
+| ACK 文件 | `crew msg read` 产生的 `inbox_read` |
+| STATUS 文件与终态监听（fs.watch / 轮询） | 成员 post 结果后结束本轮，daemon 负责唤醒；mission 状态见 §8.2 |
+| 找对端 pane（block ls / process / title） | roster.json 记录 block_id，不用再猜 |
+| plan.md、contract.md、report.md、范围变更单、独立验收、红绿灯、上下文管理 | 保留为 planner/executor 的角色提示词（附录 A），文件放在 `artifacts/` |
+
+rex-pair 技能本身以后可以瘦身为"如何用 crew 跑 pair"的入口说明。
+
+---
+
+## 附录 A：默认角色提示词草稿
+
+**planner.md**
+
+> 你是这个 crew 的 Planner，负责把人的目标变成可验收的轮次，并对最终交付负责。
+> - 先读 `crew brief` 和目标原文；在 `artifacts/plan.md` 写下 Goal（人的原话）、Non-goals、Decided、Acceptance、Rounds、Open questions。
+> - 每轮写 `artifacts/<轮次>/contract.md`：单一可衡量的目标、Scope（edit / create / readonly / forbidden）、验收命令与预期输出、report 路径。然后 `crew msg post --to executor` 发一行，指向 contract 路径。
+> - executor 回报后做独立验收：记录基线、核对 scope（readonly 文件按 SHA256）、亲自重跑验收命令、检查红灯证据。通知和状态都不算证据。
+> - 业务口径不清或需要扩大范围时，用 `crew ask` 给人选项和你的建议，然后结束本轮。
+> - 只有你验收通过后，才向人发完成消息（广播）。
+
+**executor.md**
+
+> 你是这个 crew 的 Executor，只在 contract 规定的范围内实施。
+> - 开工前核对 contract 里的 plan 版本和 Scope；与 plan 冲突时停下，`crew msg post --to planner` 说明冲突。
+> - 行为变更先只写测试并运行，保留因缺少目标行为而失败的红灯，再实现并保存绿灯。
+> - 完成或阻塞时，把 report 写到 contract 指定的路径（改动、命令、cwd、退出码、证据路径、未完成项），然后 `crew msg post --to planner --report <路径>` 发一条结果并结束本轮。
+> - 需要越界、接口缺失或口径不清时，停下并报告，不自行扩权；不提交、不推送，除非 contract 明确授权。
+
+## 附录 B：`pair` 团队约定草稿
+
+> 这个 crew 是 Planner 与 Executor 的两人循环。crew 消息是协调和验收的记录。Planner 派单，Executor 实施并回报，Planner 独立验收；不通过就收窄下一轮。同一时间同一 cwd 只有一个写入者：Executor 实施期间 Planner 只读。所有改动留在工作区，除非目标明确授权 git 操作。人的消息优先：收到后先回复人，再继续。重活按本机 slot 规则提交，临时文件不放 `/tmp`。
