@@ -6,7 +6,8 @@
     "crew": "./src/cli/main.ts"
   },
   "scripts": {
-    "test": "TMPDIR=$PWD/.tmp-test bun test"
+    "test": "TMPDIR=$PWD/.tmp-test bun test",
+    "build": "bun build src/cli/main.ts --compile --external react-devtools-core --outfile dist/crew"
   },
   "dependencies": {
     "ink": "8.0.0",

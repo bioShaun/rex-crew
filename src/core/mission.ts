@@ -412,6 +412,7 @@ export interface MissionDetail {
   status: 'active' | 'ended' | 'unknown';
   roster: any[];
   recentEvents: any[];
+  warnings?: MissionWarning[];
 }
 
 export async function showMission(
@@ -439,6 +440,8 @@ export async function showMission(
     } catch {}
   }
 
+  const warnings = extractMissionWarnings(events);
+
   return {
     id: ctx.id,
     title: ctx.title,
@@ -449,6 +452,7 @@ export async function showMission(
     status,
     roster: rosterData.members || [],
     recentEvents: events.slice(-10),
+    warnings,
   };
 }
 
@@ -486,5 +490,73 @@ export async function attachMission(
   } else {
     await rex.focus(sessionLabel);
   }
+}
+
+export interface MissionWarning {
+  seq?: number;
+  ts?: string;
+  handle?: string;
+  type: string;
+  message: string;
+  details?: any;
+}
+
+export function extractMissionWarnings(events: any[]): MissionWarning[] {
+  const warnings: MissionWarning[] = [];
+
+  for (const ev of events) {
+    if (ev.type === 'delivery') {
+      if (ev.state === 'unsubmitted') {
+        warnings.push({
+          seq: ev.seq,
+          ts: ev.ts,
+          handle: ev.handle,
+          type: 'unsubmitted',
+          message: 'Notice unsubmitted (leftover in composer, enter retry needed)',
+          details: ev,
+        });
+      } else if (ev.state === 'stuck') {
+        warnings.push({
+          seq: ev.seq,
+          ts: ev.ts,
+          handle: ev.handle,
+          type: 'stuck',
+          message: ev.reason ? `Delivery stuck: ${ev.reason}` : 'Delivery stuck (unread message hold timeout)',
+          details: ev,
+        });
+      } else if (ev.state === 'leftover') {
+        warnings.push({
+          seq: ev.seq,
+          ts: ev.ts,
+          handle: ev.handle,
+          type: 'leftover',
+          message: 'Input draft or leftover detected in composer',
+          details: ev,
+        });
+      } else if (ev.state === 'unverified') {
+        warnings.push({
+          seq: ev.seq,
+          ts: ev.ts,
+          handle: ev.handle,
+          type: 'unverified',
+          message: 'Delivery unverified (confirmation timeout)',
+          details: ev,
+        });
+      }
+    } else if (ev.type === 'member_status') {
+      if (ev.state === 'failed') {
+        warnings.push({
+          seq: ev.seq,
+          ts: ev.ts,
+          handle: ev.handle,
+          type: 'member_failed',
+          message: ev.msg || 'Member process crashed or failed',
+          details: ev,
+        });
+      }
+    }
+  }
+
+  return warnings;
 }
 

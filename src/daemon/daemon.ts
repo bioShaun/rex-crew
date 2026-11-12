@@ -63,6 +63,7 @@ export class MissionDaemon {
   private lastDeliveryState: Map<string, string> = new Map();
   private lastMissionState: MissionState | null = null;
   private allMembersIdleSince: number | null = null;
+  private lastMessageSeq: number = 0;
 
   private eventsWatcher: fs.FSWatcher | null = null;
   private rexSub: RexSubscription | null = null;
@@ -217,6 +218,7 @@ export class MissionDaemon {
   private async onEventsFileChanged(): Promise<void> {
     await this.initMembersFromRoster();
     this.recomputeInboxUnread();
+    this.updateMissionState();
     await this.checkAndDeliver();
   }
 
@@ -270,6 +272,7 @@ export class MissionDaemon {
             }
             member.lastOutputTime = this.clock.now();
             this.checkAndDeliver();
+            this.updateMissionState();
             break;
           }
         }
@@ -280,6 +283,7 @@ export class MissionDaemon {
   private async tick(): Promise<void> {
     await this.initMembersFromRoster();
     this.recomputeInboxUnread();
+    this.updateMissionState();
     await this.refreshBlockStatuses();
     await this.checkAndDeliver();
     this.updateMissionState();
@@ -424,10 +428,17 @@ export class MissionDaemon {
     const events = readEvents(this.context.eventsPath);
     const now = this.clock.now();
 
-    // 检查是否有未回答问题
+    // 检查是否有未回答问题，并检测是否有任何新消息到达
     const questions = new Set<number>();
     const answers = new Set<number>();
+    let maxMessageSeq = 0;
+
     for (const ev of events) {
+      if (ev.type === 'message' || ev.type === 'question' || ev.type === 'answer') {
+        if (ev.seq > maxMessageSeq) {
+          maxMessageSeq = ev.seq;
+        }
+      }
       if (ev.type === 'question') {
         questions.add(ev.seq);
       } else if (ev.type === 'answer') {
@@ -435,6 +446,12 @@ export class MissionDaemon {
       }
     }
     const hasUnansweredQuestions = Array.from(questions).some((qid) => !answers.has(qid));
+
+    // 如果观测到新的消息/问题/回答到达，打破空闲计时并重置起点
+    if (this.lastMessageSeq > 0 && maxMessageSeq > this.lastMessageSeq) {
+      this.allMembersIdleSince = null;
+    }
+    this.lastMessageSeq = maxMessageSeq;
 
     let hasBusyMembers = false;
     let hasFailedMembers = false;

@@ -15,7 +15,6 @@ import { appendEvent, readEvents } from '../core/events.js';
 import { parseRecipients } from '../core/address.js';
 import { projectInbox } from '../core/inbox.js';
 import { runDaemon } from '../daemon/daemon.js';
-import { runTui } from '../tui/runner.js';
 
 export async function main(args: string[], rexAdapter?: RexAdapter): Promise<number> {
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
@@ -84,9 +83,23 @@ Usage:
 // ------------------- crew crew ... -------------------
 async function handleCrew(args: string[]): Promise<number> {
   const op = args[0];
+  if (!op || op === '--help' || op === '-h') {
+    console.log(`Usage: crew crew <subcommand> [options]
+
+Subcommands:
+  ls                  List available crew templates
+  show <name>         Show configuration of a crew template
+  check <name>        Validate a crew configuration
+`);
+    return 0;
+  }
   const bundle = loadConfig();
 
   if (op === 'ls') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log('Usage: crew crew ls');
+      return 0;
+    }
     for (const [name, cfg] of bundle.crews.entries()) {
       console.log(`${name.padEnd(16)} ${cfg.description || ''}`);
     }
@@ -94,6 +107,10 @@ async function handleCrew(args: string[]): Promise<number> {
   }
 
   if (op === 'show') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log('Usage: crew crew show <name>');
+      return 0;
+    }
     const name = args[1];
     if (!name) {
       console.error('Usage: crew crew show <name>');
@@ -116,6 +133,10 @@ async function handleCrew(args: string[]): Promise<number> {
   }
 
   if (op === 'check') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log('Usage: crew crew check <name>');
+      return 0;
+    }
     const name = args[1];
     if (!name) {
       console.error('Usage: crew crew check <name>');
@@ -138,9 +159,22 @@ async function handleCrew(args: string[]): Promise<number> {
 // ------------------- crew role ... -------------------
 async function handleRole(args: string[]): Promise<number> {
   const op = args[0];
+  if (!op || op === '--help' || op === '-h') {
+    console.log(`Usage: crew role <subcommand> [options]
+
+Subcommands:
+  ls                  List available role templates
+  show <name>         Show configuration of a role template
+`);
+    return 0;
+  }
   const bundle = loadConfig();
 
   if (op === 'ls') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log('Usage: crew role ls');
+      return 0;
+    }
     for (const [name, cfg] of bundle.roles.entries()) {
       console.log(`${name.padEnd(16)} (runtime: ${cfg.runtime}, default handle: ${cfg.handle})`);
     }
@@ -148,6 +182,10 @@ async function handleRole(args: string[]): Promise<number> {
   }
 
   if (op === 'show') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log('Usage: crew role show <name>');
+      return 0;
+    }
     const name = args[1];
     if (!name) {
       console.error('Usage: crew role show <name>');
@@ -172,6 +210,14 @@ async function handleRole(args: string[]): Promise<number> {
 
 // ------------------- crew roster -------------------
 async function handleRoster(args: string[]): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`Usage: crew roster [--mission <id>]
+
+Options:
+  --mission <id>      Target mission ID (if outside mission context)
+`);
+    return 0;
+  }
   const missionFlagIdx = args.indexOf('--mission');
   const missionId = missionFlagIdx !== -1 ? args[missionFlagIdx + 1] : undefined;
   const ctx = findMission({ missionId });
@@ -195,6 +241,14 @@ async function handleRoster(args: string[]): Promise<number> {
 
 // ------------------- crew brief -------------------
 async function handleBrief(args: string[]): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`Usage: crew brief [--mission <id>]
+
+Options:
+  --mission <id>      Target mission ID (if outside mission context)
+`);
+    return 0;
+  }
   const missionFlagIdx = args.indexOf('--mission');
   const missionId = missionFlagIdx !== -1 ? args[missionFlagIdx + 1] : undefined;
   const ctx = findMission({ missionId });
@@ -219,6 +273,15 @@ async function handleBrief(args: string[]): Promise<number> {
 // ------------------- crew msg ... -------------------
 async function handleMsg(args: string[]): Promise<number> {
   const sub = args[0];
+  if (!sub || sub === '--help' || sub === '-h') {
+    console.log(`Usage: crew msg <subcommand> [options]
+
+Subcommands:
+  post      Post a message to crew members or human
+  read      Read unread messages from your inbox
+`);
+    return 0;
+  }
   if (sub === 'post') {
     return await handleMsgPost(args.slice(1));
   } else if (sub === 'read') {
@@ -230,6 +293,17 @@ async function handleMsg(args: string[]): Promise<number> {
 }
 
 async function handleMsgPost(args: string[]): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`Usage: crew msg post [--to <handle>]... [--file <path>] [--report <path>] [--mission <id>] [text]
+
+Options:
+  --to <handle>       Recipient handle(s); if omitted, addressed by leading @handle or broadcast
+  --file <path>       Read message body from file
+  --report <path>     Attach a report artifact path
+  --mission <id>      Target mission ID (if outside mission context)
+`);
+    return 0;
+  }
   let missionId: string | undefined;
   let reportPath: string | undefined;
   let filePath: string | undefined;
@@ -302,6 +376,17 @@ async function handleMsgPost(args: string[]): Promise<number> {
 }
 
 async function handleMsgRead(args: string[]): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`Usage: crew msg read [--all] [--since <seq>] [--from <handle>] [--mission <id>]
+
+Options:
+  --all               Print all inbox messages since joining (confirms read)
+  --since <seq>       Inspect messages since seq (does NOT confirm read)
+  --from <handle>     Inspect messages from handle (does NOT confirm read)
+  --mission <id>      Target mission ID (if outside mission context)
+`);
+    return 0;
+  }
   let isAll = false;
   let sinceSeq: number | undefined;
   let fromHandle: string | undefined;
@@ -423,6 +508,15 @@ async function handleMsgRead(args: string[]): Promise<number> {
 
 // ------------------- crew ask -------------------
 async function handleAsk(args: string[]): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`Usage: crew ask "question" --choice <A> --choice <B> ... [--mission <id>]
+
+Options:
+  --choice <text>     Available choice for human to select
+  --mission <id>      Target mission ID (if outside mission context)
+`);
+    return 0;
+  }
   let missionId: string | undefined;
   const choices: string[] = [];
   const textParts: string[] = [];
@@ -463,6 +557,19 @@ async function handleAsk(args: string[]): Promise<number> {
 
 // ------------------- crew answer -------------------
 async function handleAnswer(args: string[]): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`Usage: crew answer <qid> <choice> [--note <text>] [--mission <id>]
+
+Arguments:
+  <qid>               Question seq / ID to answer
+  <choice>            Selected choice text or 1-based index
+
+Options:
+  --note <text>       Optional note / reason
+  --mission <id>      Target mission ID (if outside mission context)
+`);
+    return 0;
+  }
   let missionId: string | undefined;
   let note: string | undefined;
   const positional: string[] = [];
@@ -523,8 +630,33 @@ async function handleAnswer(args: string[]): Promise<number> {
 // ------------------- crew mission ... -------------------
 async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
   const op = args[0];
+  if (!op || op === '--help' || op === '-h') {
+    console.log(`Usage: crew mission <subcommand> [options]
+
+Subcommands:
+  start     Start a new mission
+  ls        List all missions
+  show      Show mission details and recent warnings
+  stop      Stop a mission
+  attach    Focus to mission console in Rex
+`);
+    return 0;
+  }
 
   if (op === 'start') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(`Usage: crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
+
+Options:
+  --crew <name>       Crew template name (e.g. pair)
+  --title <text>      Mission title
+  --goal <text>       Mission goal text
+  --goal-file <path>  Path to mission goal markdown file
+  --cwd <dir>         Working directory (default: current directory)
+  --json              Output result as JSON
+`);
+      return 0;
+    }
     let crewName = '';
     let title = '';
     let goal = '';
@@ -563,6 +695,14 @@ async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
   }
 
   if (op === 'ls') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(`Usage: crew mission ls [--json]
+
+Options:
+  --json              Output list as JSON
+`);
+      return 0;
+    }
     const asJson = args.includes('--json');
     const missions = await listMissions({ rex });
     if (asJson) {
@@ -576,6 +716,14 @@ async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
   }
 
   if (op === 'show') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(`Usage: crew mission show <id> [--json]
+
+Options:
+  --json              Output mission details as JSON
+`);
+      return 0;
+    }
     const id = args[1];
     const asJson = args.includes('--json');
     const detail = await showMission(id, { rex });
@@ -591,11 +739,29 @@ async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
       for (const m of detail.roster) {
         console.log(`  - @${m.handle} (${m.role}, ${m.runtime}) block: ${m.block_id || '(none)'}`);
       }
+      console.log('\nRECENT WARNINGS:');
+      if (detail.warnings && detail.warnings.length > 0) {
+        for (const w of detail.warnings) {
+          const time = w.ts ? `[${w.ts.slice(11, 19)}] ` : '';
+          const target = w.handle ? `@${w.handle}: ` : '';
+          console.log(`  - ${time}${target}${w.message}`);
+        }
+      } else {
+        console.log('  None');
+      }
     }
     return 0;
   }
 
   if (op === 'stop') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(`Usage: crew mission stop <id>
+
+Arguments:
+  <id>                Mission ID to stop
+`);
+      return 0;
+    }
     const id = args[1];
     if (!id) {
       console.error('Usage: crew mission stop <id>');
@@ -607,6 +773,14 @@ async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
   }
 
   if (op === 'attach') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(`Usage: crew mission attach <id>
+
+Arguments:
+  <id>                Mission ID to attach
+`);
+      return 0;
+    }
     const id = args[1];
     if (!id) {
       console.error('Usage: crew mission attach <id>');
@@ -621,13 +795,30 @@ async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
 }
 
 async function handleDaemon(args: string[]): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`Usage: crew daemon <mission-id>
+
+Arguments:
+  <mission-id>        Mission ID to run the daemon for
+`);
+    return 0;
+  }
   const missionId = args[0];
   return await runDaemon(missionId);
 }
 
 async function handleTui(args: string[], rexAdapter?: RexAdapter): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`Usage: crew tui <mission-id>
+
+Arguments:
+  <mission-id>        Mission ID to attach interactive TUI
+`);
+    return 0;
+  }
   const missionId = args[0];
   try {
+    const { runTui } = await import('../tui/runner.js');
     return await runTui({ missionId, rex: rexAdapter });
   } catch (err: any) {
     console.error(`Error running TUI: ${err?.message || err}`);

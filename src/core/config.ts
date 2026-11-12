@@ -135,6 +135,27 @@ function loadDir(dir: string, bundle: ConfigBundle) {
   }
 }
 
+export function findDefaultsDir(options?: { defaultsDir?: string }): string | undefined {
+  if (options?.defaultsDir && fs.existsSync(options.defaultsDir)) {
+    return options.defaultsDir;
+  }
+  const candidates = [
+    path.resolve(import.meta.dir, '../../defaults'),
+    path.resolve(path.dirname(process.execPath), '../defaults'),
+    path.resolve(path.dirname(process.execPath), 'defaults'),
+    path.resolve(process.cwd(), 'defaults'),
+    '/project/glx/agent/crew-pair-cli/defaults',
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isDirectory()) {
+        return c;
+      }
+    } catch {}
+  }
+  return undefined;
+}
+
 export function loadConfig(options?: {
   cwd?: string;
   homeConfigDir?: string;
@@ -147,10 +168,43 @@ export function loadConfig(options?: {
   };
 
   // 1. Defaults directory
-  const defaultsDir =
-    options?.defaultsDir ||
-    path.resolve(import.meta.dir, '../../defaults');
-  loadDir(defaultsDir, bundle);
+  const defaultsDir = findDefaultsDir(options);
+  if (defaultsDir) {
+    loadDir(defaultsDir, bundle);
+  } else {
+    // 内置兜底
+    bundle.runtimes = {
+      pi: { command: 'pi' },
+      devin: { command: 'devin' },
+      claude: { command: 'claude' },
+    };
+    bundle.roles.set('planner', {
+      name: 'Planner',
+      handle: 'planner',
+      runtime: 'pi',
+      args: ['--model', 'tcuni/gpt-6.1-terra'],
+      prompt: 'planner.md',
+      promptContent: '你是这个 crew 的 Planner，负责把人的目标变成可验收的轮次，并对最终交付负责。',
+    });
+    bundle.roles.set('executor', {
+      name: 'Executor',
+      handle: 'executor',
+      runtime: 'devin',
+      args: ['--permission-mode', 'dangerous', '--model', 'swe-2'],
+      prompt: 'executor.md',
+      promptContent: '你是这个 crew 的 Executor，只在 contract 规定的范围内实施。',
+    });
+    bundle.crews.set('pair', {
+      name: 'pair',
+      description: 'Planner 规划与独立验收，Executor 在工单范围内实施',
+      conventions: 'pair.md',
+      conventionsContent: '这个 crew 是 Planner 与 Executor 的两人循环。',
+      slot: [
+        { role: 'planner' },
+        { role: 'executor' },
+      ],
+    });
+  }
 
   // 2. ~/.config/crew/
   const homeConfigDir =
