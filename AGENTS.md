@@ -1,6 +1,6 @@
 # crew 开发与测试约定 (AGENTS.md)
 
-本项目是基于 Rex 的多 agent 协作控制台。M1 阶段交付核心库与成员侧命令（不涉及 Rex 与 Daemon）。
+本项目是基于 Rex 的多 agent 协作控制台。M1 阶段交付核心库与成员侧命令，M2 阶段交付 Rex 适配层与 mission 生命周期。
 
 ## 1. 关键命令
 
@@ -30,10 +30,15 @@
 3. **TOML 解析**：
    - 充分利用 Bun 1.4 内置的 `Bun.TOML.parse` 能力，无需引入任何第三方 TOML npm 依赖。
 
-4. **配置查找顺序**：
+4. **Rex 适配层与 FakeRex**：
+   - 单元测试运行在 `FakeRexAdapter`（`src/rex/fake.ts`）上，保证测试快速且完全脱敏脱耦。
+   - 真机交互通过 `CliRexAdapter`（`src/rex/cli.ts`）调用 `rex` 命令行。
+   - `rex` 没有原生 `--env` 参数，采用 Unix 标准 `rex run ... -- env KEY=VAL ... <cmd>` 注入环境变量。
+
+5. **配置查找顺序**：
    - 内置 `defaults/` -> `~/.config/crew/` -> `<cwd>/.crew/config/`，后者按名称覆盖前者。
 
-5. **退出码规范 (§10)**：
+6. **退出码规范 (§10)**：
    - `0`：成功
    - `1`：被拒绝或运行错误
    - `2`：用法或引用错误（如未知 handle、参数错误）

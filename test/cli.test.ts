@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { main } from '../src/cli/cli-impl.js';
 import { createMissionDir } from '../src/core/mission.js';
 import { readEvents } from '../src/core/events.js';
+import { FakeRexAdapter } from '../src/rex/fake.js';
 
 const TEST_DIR = path.resolve(process.cwd(), '.tmp-test', 'cli-test');
 
@@ -167,4 +168,72 @@ describe('CLI Commands (§6, §10)', () => {
       process.env = origEnv;
     }
   });
+
+  it('crew mission start / ls / show / stop / attach CLI commands', async () => {
+    const crewHome = path.join(TEST_DIR, '.crew');
+    const fakeRex = new FakeRexAdapter();
+    const origEnv = { ...process.env };
+    process.env.CREW_HOME = crewHome;
+
+    let logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args) => logs.push(args.join(' '));
+
+    try {
+      // 1. mission start
+      logs = [];
+      const codeStart = await main(
+        [
+          'mission',
+          'start',
+          '--crew',
+          'pair',
+          '--title',
+          'CLI Lifecycle',
+          '--goal',
+          'CLI lifecycle test goal',
+          '--cwd',
+          TEST_DIR,
+          '--json',
+        ],
+        fakeRex
+      );
+      expect(codeStart).toBe(0);
+      const startOut = JSON.parse(logs.join('\n'));
+      expect(startOut.context.id).toBeDefined();
+      const missionId = startOut.context.id;
+
+      // 2. mission ls
+      logs = [];
+      const codeLs = await main(['mission', 'ls'], fakeRex);
+      expect(codeLs).toBe(0);
+      expect(logs.some((l) => l.includes(missionId))).toBe(true);
+
+      // 3. mission show
+      logs = [];
+      const codeShow = await main(['mission', 'show', missionId, '--json'], fakeRex);
+      expect(codeShow).toBe(0);
+      const showOut = JSON.parse(logs.join('\n'));
+      expect(showOut.id).toBe(missionId);
+      expect(showOut.status).toBe('active');
+
+      // 4. mission attach
+      const codeAttach = await main(['mission', 'attach', missionId], fakeRex);
+      expect(codeAttach).toBe(0);
+
+      // 5. mission stop
+      const codeStop = await main(['mission', 'stop', missionId], fakeRex);
+      expect(codeStop).toBe(0);
+
+      // Verify mission is stopped
+      logs = [];
+      await main(['mission', 'show', missionId, '--json'], fakeRex);
+      const showOutAfter = JSON.parse(logs.join('\n'));
+      expect(showOutAfter.status).toBe('ended');
+    } finally {
+      console.log = origLog;
+      process.env = origEnv;
+    }
+  });
 });
+

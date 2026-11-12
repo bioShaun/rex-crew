@@ -1,7 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { loadConfig, validateCrew, type ResolvedCrew, type ResolvedMember } from './config.js';
-import { appendEvent } from './events.js';
+import { appendEvent, readEvents } from './events.js';
+import type { RexAdapter } from '../rex/adapter.js';
 
 export interface MissionContext {
   id: string;
@@ -40,6 +41,7 @@ export function createMissionDir(options: {
   cwd?: string;
   crewHome?: string;
   rexSessionId?: string;
+  skipMemberJoinedEvents?: boolean;
 }): MissionContext {
   const cwd = options.cwd || process.cwd();
   const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
@@ -76,26 +78,28 @@ export function createMissionDir(options: {
 
   const rosterMembers: any[] = [];
 
-  // For each member, append member_joined and record joined_seq
-  for (const m of resolvedCrew.members) {
-    const joinedEvent = appendEvent(eventsPath, {
-      type: 'member_joined',
-      handle: m.handle,
-      role: m.role,
-      runtime: m.runtime,
-      block_id: '',
-    });
+  if (!options.skipMemberJoinedEvents) {
+    // For each member, append member_joined and record joined_seq
+    for (const m of resolvedCrew.members) {
+      const joinedEvent = appendEvent(eventsPath, {
+        type: 'member_joined',
+        handle: m.handle,
+        role: m.role,
+        runtime: m.runtime,
+        block_id: '',
+      });
 
-    rosterMembers.push({
-      handle: m.handle,
-      role: m.role,
-      runtime: m.runtime,
-      command: m.command,
-      args: m.args,
-      block_id: '',
-      window_id: '',
-      joined_seq: joinedEvent.seq,
-    });
+      rosterMembers.push({
+        handle: m.handle,
+        role: m.role,
+        runtime: m.runtime,
+        command: m.command,
+        args: m.args,
+        block_id: '',
+        window_id: '',
+        joined_seq: joinedEvent.seq,
+      });
+    }
   }
 
   // Write roster.json
@@ -119,7 +123,7 @@ export function createMissionDir(options: {
   );
 
   // Write members/<handle>/brief.md for each member
-  const rosterSummary = rosterMembers
+  const rosterSummary = resolvedCrew.members
     .map((m) => `- @${m.handle} (${m.role}, ${m.runtime})`)
     .join('\n');
 
@@ -216,3 +220,266 @@ export function findMission(options?: {
     artifactsDir: path.join(missionDir, 'artifacts'),
   };
 }
+
+export interface StartMissionOptions {
+  id?: string;
+  title: string;
+  crewName: string;
+  goal: string;
+  cwd?: string;
+  crewHome?: string;
+}
+
+export interface StartMissionResult {
+  context: MissionContext;
+  sessionLabel: string;
+  sessionId: string;
+}
+
+export async function startMission(
+  options: StartMissionOptions,
+  rex: RexAdapter
+): Promise<StartMissionResult> {
+  const cwd = options.cwd || process.cwd();
+  const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
+  const id = options.id || generateMissionId(options.title);
+  const sessionLabel = `crew-${id}`;
+
+  // 1. 校验 crew
+  const resolvedCrew = validateCrew(options.crewName);
+
+  // 2. 建目录，写 mission.json、goal.md、各成员 brief.md
+  const context = createMissionDir({
+    id,
+    title: options.title,
+    crewName: options.crewName,
+    goal: options.goal,
+    cwd,
+    crewHome,
+    skipMemberJoinedEvents: true,
+  });
+
+  // 3. rex new crew-<id> --window console -c <cwd> -- crew tui <id>
+  const sessionRes = await rex.newSession(sessionLabel, {
+    window: 'console',
+    cwd,
+    command: ['crew', 'tui', id],
+  });
+
+  // 4. rex run -s <session> --label crewd --focus=false -- crew daemon <id>
+  await rex.runBlock(sessionLabel, {
+    label: 'crewd',
+    focus: false,
+    cwd,
+    command: ['crew', 'daemon', id],
+  });
+
+  // 5. 对每个 slot 执行 rex run -s <session> --label <handle> --focus=false -c <cwd> -- env CREW_...=... <command> <args...>
+  const rosterMembers: any[] = [];
+  for (const m of resolvedCrew.members) {
+    const env: Record<string, string> = {
+      CREW_HOME: crewHome,
+      CREW_MISSION: id,
+      CREW_HANDLE: m.handle,
+    };
+    if (process.env.TCUNI_API_KEY) env.TCUNI_API_KEY = process.env.TCUNI_API_KEY;
+    if (process.env.PATH) env.PATH = process.env.PATH;
+
+    const blockRes = await rex.runBlock(sessionLabel, {
+      label: m.handle,
+      focus: false,
+      cwd,
+      env,
+      command: [m.command, ...m.args],
+    });
+
+    const joinedEvent = appendEvent(context.eventsPath, {
+      type: 'member_joined',
+      handle: m.handle,
+      role: m.role,
+      runtime: m.runtime,
+      block_id: blockRes.blockId,
+    });
+
+    rosterMembers.push({
+      handle: m.handle,
+      role: m.role,
+      runtime: m.runtime,
+      command: m.command,
+      args: m.args,
+      block_id: blockRes.blockId,
+      window_id: blockRes.windowId || '',
+      joined_seq: joinedEvent.seq,
+    });
+  }
+
+  // 更新 roster.json
+  fs.writeFileSync(context.rosterPath, JSON.stringify({ members: rosterMembers }, null, 2));
+
+  // 更新 mission.json 中的 rex_session_id
+  const missionJson = JSON.parse(fs.readFileSync(context.missionJsonPath, 'utf-8'));
+  missionJson.rex_session_id = sessionRes.sessionId;
+  fs.writeFileSync(context.missionJsonPath, JSON.stringify(missionJson, null, 2));
+
+  return {
+    context,
+    sessionLabel,
+    sessionId: sessionRes.sessionId,
+  };
+}
+
+export interface MissionSummary {
+  id: string;
+  title: string;
+  cwd: string;
+  crew: string;
+  createdAt: string;
+  rexSessionId: string;
+  status: 'active' | 'ended' | 'unknown';
+}
+
+export async function listMissions(options?: {
+  crewHome?: string;
+  cwd?: string;
+  rex?: RexAdapter;
+}): Promise<MissionSummary[]> {
+  const cwd = options?.cwd || process.cwd();
+  const crewHome = options?.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
+  const missionsDir = path.join(crewHome, 'missions');
+
+  if (!fs.existsSync(missionsDir)) {
+    return [];
+  }
+
+  let activeSessions: Set<string> | undefined;
+  if (options?.rex) {
+    try {
+      const list = await options.rex.listSessions();
+      activeSessions = new Set();
+      for (const s of list) {
+        activeSessions.add(s.sessionId);
+        activeSessions.add(s.label);
+      }
+    } catch {}
+  }
+
+  const entries = fs.readdirSync(missionsDir).sort().reverse();
+  const result: MissionSummary[] = [];
+
+  for (const id of entries) {
+    const mDir = path.join(missionsDir, id);
+    const jsonPath = path.join(mDir, 'mission.json');
+    if (!fs.existsSync(jsonPath)) continue;
+
+    try {
+      const data = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
+      let status: 'active' | 'ended' | 'unknown' = 'unknown';
+      if (activeSessions) {
+        const sessionLabel = `crew-${id}`;
+        const isActive =
+          activeSessions.has(sessionLabel) ||
+          (data.rex_session_id && activeSessions.has(data.rex_session_id));
+        status = isActive ? 'active' : 'ended';
+      }
+
+      result.push({
+        id,
+        title: data.title || id,
+        cwd: data.cwd || cwd,
+        crew: data.crew?.name || '',
+        createdAt: data.created_at || '',
+        rexSessionId: data.rex_session_id || '',
+        status,
+      });
+    } catch {}
+  }
+
+  return result;
+}
+
+export interface MissionDetail {
+  id: string;
+  title: string;
+  cwd: string;
+  crew: ResolvedCrew;
+  createdAt: string;
+  rexSessionId: string;
+  status: 'active' | 'ended' | 'unknown';
+  roster: any[];
+  recentEvents: any[];
+}
+
+export async function showMission(
+  missionId?: string,
+  options?: { crewHome?: string; cwd?: string; rex?: RexAdapter }
+): Promise<MissionDetail> {
+  const ctx = findMission({
+    missionId,
+    crewHome: options?.crewHome,
+    cwd: options?.cwd,
+  });
+
+  const missionData = JSON.parse(fs.readFileSync(ctx.missionJsonPath, 'utf-8'));
+  const rosterData = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+  const events = readEvents(ctx.eventsPath);
+
+  let status: 'active' | 'ended' | 'unknown' = 'unknown';
+  if (options?.rex) {
+    try {
+      const list = await options.rex.listSessions();
+      const active = list.some(
+        (s) => s.label === `crew-${ctx.id}` || s.sessionId === missionData.rex_session_id
+      );
+      status = active ? 'active' : 'ended';
+    } catch {}
+  }
+
+  return {
+    id: ctx.id,
+    title: ctx.title,
+    cwd: ctx.cwd,
+    crew: missionData.crew,
+    createdAt: missionData.created_at,
+    rexSessionId: missionData.rex_session_id,
+    status,
+    roster: rosterData.members || [],
+    recentEvents: events.slice(-10),
+  };
+}
+
+export async function stopMission(
+  missionId: string,
+  rex: RexAdapter,
+  options?: { crewHome?: string; cwd?: string }
+): Promise<void> {
+  const ctx = findMission({
+    missionId,
+    crewHome: options?.crewHome,
+    cwd: options?.cwd,
+  });
+
+  const sessionLabel = `crew-${ctx.id}`;
+  await rex.killSession(sessionLabel);
+}
+
+export async function attachMission(
+  missionId: string,
+  rex: RexAdapter,
+  options?: { crewHome?: string; cwd?: string }
+): Promise<void> {
+  const ctx = findMission({
+    missionId,
+    crewHome: options?.crewHome,
+    cwd: options?.cwd,
+  });
+
+  const sessionLabel = `crew-${ctx.id}`;
+  const blocks = await rex.listBlocks(sessionLabel);
+  const consoleBlock = blocks.find((b) => b.label === 'console') || blocks[0];
+  if (consoleBlock) {
+    await rex.focus(sessionLabel, consoleBlock.blockId);
+  } else {
+    await rex.focus(sessionLabel);
+  }
+}
+

@@ -1,0 +1,232 @@
+import { spawnSync } from 'node:child_process';
+import type {
+  RexAdapter,
+  NewSessionResult,
+  RunBlockResult,
+  BlockInfo,
+  SessionInspectResult,
+} from './adapter.js';
+
+export class CliRexAdapter implements RexAdapter {
+  private rexBin: string;
+
+  constructor(rexBin = 'rex') {
+    this.rexBin = rexBin;
+  }
+
+  private run(args: string[], input?: string): string {
+    const res = spawnSync(this.rexBin, args, {
+      encoding: 'utf-8',
+      input,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+
+    if (res.error) {
+      throw new Error(`Failed to execute rex: ${res.error.message}`);
+    }
+
+    if (res.status !== 0) {
+      const errOut = (res.stderr || res.stdout || '').trim();
+      if (errOut.includes('failed to connect') || errOut.includes('server unreachable')) {
+        const err = new Error(`Rex server unreachable: ${errOut}`);
+        (err as any).exitCode = 3;
+        throw err;
+      }
+      throw new Error(`rex ${args[0]} failed (exit ${res.status}): ${errOut}`);
+    }
+
+    return res.stdout || '';
+  }
+
+  formatRunArgs(session: string, options: {
+    label?: string;
+    focus?: boolean;
+    cwd?: string;
+    env?: Record<string, string>;
+    command: string[];
+    keepOpen?: boolean;
+  }): string[] {
+    const args: string[] = ['run', '-s', session];
+
+    if (options.label) {
+      args.push('--label', options.label);
+    }
+    if (options.focus !== undefined) {
+      args.push(`--focus=${options.focus}`);
+    }
+    if (options.cwd) {
+      args.push('-c', options.cwd);
+    }
+    if (options.keepOpen) {
+      args.push('--keep-open');
+    }
+    args.push('--json');
+    args.push('--');
+
+    const cmdWithEnv: string[] = [];
+    if (options.env && Object.keys(options.env).length > 0) {
+      cmdWithEnv.push('env');
+      for (const [k, v] of Object.entries(options.env)) {
+        cmdWithEnv.push(`${k}=${v}`);
+      }
+    }
+    cmdWithEnv.push(...options.command);
+
+    return [...args, ...cmdWithEnv];
+  }
+
+  async newSession(label: string, options: {
+    window?: string;
+    cwd?: string;
+    command: string[];
+    keepOpen?: boolean;
+  }): Promise<NewSessionResult> {
+    const args = ['new', label];
+    if (options.window) {
+      args.push('--window', options.window);
+    }
+    if (options.cwd) {
+      args.push('-c', options.cwd);
+    }
+    if (options.keepOpen) {
+      args.push('--keep-open');
+    }
+    args.push('--json');
+    args.push('--', ...options.command);
+
+    const out = this.run(args);
+    const parsed = JSON.parse(out);
+
+    const sessionId = parsed.session_id;
+    const initialWin = parsed.initial_windows?.[0];
+    const windowId = initialWin?.window_id || '';
+    const blockId = initialWin?.block_ids?.[0] || '';
+
+    return { sessionId, windowId, blockId };
+  }
+
+  async runBlock(session: string, options: {
+    label?: string;
+    focus?: boolean;
+    cwd?: string;
+    env?: Record<string, string>;
+    command: string[];
+    keepOpen?: boolean;
+  }): Promise<RunBlockResult> {
+    const args = this.formatRunArgs(session, options);
+    const out = this.run(args);
+    const parsed = JSON.parse(out);
+
+    const windowId = parsed.window_id;
+    const blockId = parsed.block_ids?.[0] || '';
+
+    return { blockId, windowId };
+  }
+
+  async listBlocks(session: string): Promise<BlockInfo[]> {
+    const out = this.run(['block', 'ls', '-s', session, '--json']);
+    const parsed = JSON.parse(out);
+    return (parsed.blocks || []).map((b: any) => ({
+      blockId: b.block_id,
+      label: b.label || '',
+      windowId: b.window_id,
+      flavor: b.flavor,
+    }));
+  }
+
+  async inspectSession(session: string): Promise<SessionInspectResult> {
+    const out = this.run(['session', 'inspect', session, '--json']);
+    const parsed = JSON.parse(out);
+
+    const windows = (parsed.windows || []).map((w: any) => {
+      const blocks: BlockInfo[] = [];
+      for (const layer of w.layers || []) {
+        for (const b of layer.blocks || []) {
+          blocks.push({
+            blockId: b.block_id,
+            label: b.label || '',
+            windowId: w.window_id,
+            flavor: b.flavor,
+          });
+        }
+      }
+      return {
+        windowId: w.window_id,
+        label: w.label,
+        focusedBlockId: w.focused_block_id,
+        blocks,
+      };
+    });
+
+    return {
+      sessionId: parsed.session_id,
+      label: parsed.label || session,
+      windows,
+    };
+  }
+
+  async callBlock(session: string, blockId: string, method: string, params?: any): Promise<any> {
+    const args = ['block', 'call', '-s', session, '-b', blockId, method];
+    let input: string | undefined;
+    if (params !== undefined) {
+      input = typeof params === 'string' ? params : JSON.stringify(params);
+      args.push('-');
+    }
+    const out = this.run(args, input);
+    try {
+      return JSON.parse(out);
+    } catch {
+      return out;
+    }
+  }
+
+  async capture(session: string, blockId?: string, options?: { trim?: boolean; lines?: number }): Promise<string> {
+    const args = ['capture', '-s', session];
+    if (blockId) {
+      args.push('-b', blockId);
+    }
+    if (options?.trim) {
+      args.push('--trim');
+    }
+    return this.run(args);
+  }
+
+  async sendText(session: string, blockId: string | undefined, text: string): Promise<void> {
+    const args = ['send', '-s', session];
+    if (blockId) {
+      args.push('-b', blockId);
+    }
+    args.push(text);
+    this.run(args);
+  }
+
+  async sendKey(session: string, blockId: string | undefined, key: string): Promise<void> {
+    const args = ['send-key', '-s', session];
+    if (blockId) {
+      args.push('-b', blockId);
+    }
+    args.push(key);
+    this.run(args);
+  }
+
+  async focus(session: string, target?: string): Promise<void> {
+    const args = ['focus', '-s', session];
+    if (target) {
+      args.push(target);
+    }
+    this.run(args);
+  }
+
+  async killSession(session: string): Promise<void> {
+    this.run(['kill', session]);
+  }
+
+  async listSessions(): Promise<Array<{ sessionId: string; label: string }>> {
+    const out = this.run(['ls', '--json']);
+    const parsed = JSON.parse(out);
+    return (parsed.sessions || []).map((s: any) => ({
+      sessionId: s.session_id,
+      label: s.label || '',
+    }));
+  }
+}

@@ -1,18 +1,28 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { loadConfig, validateCrew } from '../core/config.js';
-import { findMission } from '../core/mission.js';
+import {
+  findMission,
+  startMission,
+  listMissions,
+  showMission,
+  stopMission,
+  attachMission,
+} from '../core/mission.js';
+import type { RexAdapter } from '../rex/adapter.js';
+import { CliRexAdapter } from '../rex/cli.js';
 import { appendEvent, readEvents } from '../core/events.js';
 import { parseRecipients } from '../core/address.js';
 import { projectInbox } from '../core/inbox.js';
 
-export async function main(args: string[]): Promise<number> {
+export async function main(args: string[], rexAdapter?: RexAdapter): Promise<number> {
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
     printHelp();
     return 0;
   }
 
   const sub = args[0];
+  const rex = rexAdapter || new CliRexAdapter();
 
   try {
     switch (sub) {
@@ -30,6 +40,12 @@ export async function main(args: string[]): Promise<number> {
         return await handleAsk(args.slice(1));
       case 'answer':
         return await handleAnswer(args.slice(1));
+      case 'mission':
+        return await handleMission(args.slice(1), rex);
+      case 'daemon':
+        return await handleDaemon(args.slice(1));
+      case 'tui':
+        return await handleTui(args.slice(1));
       default:
         console.error(`Unknown command: ${sub}`);
         printHelp();
@@ -45,6 +61,11 @@ function printHelp() {
   console.log(`crew - Rex-based multi-agent collaboration console
 
 Usage:
+  crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
+  crew mission ls [--json]
+  crew mission show <id> [--json]
+  crew mission stop <id>
+  crew mission attach <id>
   crew msg post [--to <handle>]... [--file <path>] [--report <path>] [text]
   crew msg read [--all] [--since <seq>] [--from <handle>]
   crew ask "question" --choice <A> --choice <B> ...
@@ -494,3 +515,122 @@ async function handleAnswer(args: string[]): Promise<number> {
   console.log(`Answered Question #${qid} with: "${resolvedChoice}"${note ? ` (${note})` : ''}`);
   return 0;
 }
+
+// ------------------- crew mission ... -------------------
+async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
+  const op = args[0];
+
+  if (op === 'start') {
+    let crewName = '';
+    let title = '';
+    let goal = '';
+    let cwd = process.cwd();
+    let asJson = false;
+
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '--crew' && args[i + 1]) {
+        crewName = args[++i];
+      } else if (args[i] === '--title' && args[i + 1]) {
+        title = args[++i];
+      } else if (args[i] === '--goal' && args[i + 1]) {
+        goal = args[++i];
+      } else if (args[i] === '--goal-file' && args[i + 1]) {
+        const p = args[++i];
+        goal = fs.readFileSync(p, 'utf-8');
+      } else if (args[i] === '--cwd' && args[i + 1]) {
+        cwd = args[++i];
+      } else if (args[i] === '--json') {
+        asJson = true;
+      }
+    }
+
+    if (!crewName || !title || !goal) {
+      console.error('Usage: crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]');
+      return 2;
+    }
+
+    const res = await startMission({ crewName, title, goal, cwd }, rex);
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Mission started: ${res.context.id} (${res.sessionLabel})`);
+    }
+    return 0;
+  }
+
+  if (op === 'ls') {
+    const asJson = args.includes('--json');
+    const missions = await listMissions({ rex });
+    if (asJson) {
+      console.log(JSON.stringify(missions, null, 2));
+    } else {
+      for (const m of missions) {
+        console.log(`${m.id.padEnd(28)} ${m.status.padEnd(8)} ${m.title}`);
+      }
+    }
+    return 0;
+  }
+
+  if (op === 'show') {
+    const id = args[1];
+    const asJson = args.includes('--json');
+    const detail = await showMission(id, { rex });
+    if (asJson) {
+      console.log(JSON.stringify(detail, null, 2));
+    } else {
+      console.log(`Mission: ${detail.id}`);
+      console.log(`Title:   ${detail.title}`);
+      console.log(`Status:  ${detail.status}`);
+      console.log(`CWD:     ${detail.cwd}`);
+      console.log(`Rex:     ${detail.rexSessionId}`);
+      console.log('Members:');
+      for (const m of detail.roster) {
+        console.log(`  - @${m.handle} (${m.role}, ${m.runtime}) block: ${m.block_id || '(none)'}`);
+      }
+    }
+    return 0;
+  }
+
+  if (op === 'stop') {
+    const id = args[1];
+    if (!id) {
+      console.error('Usage: crew mission stop <id>');
+      return 2;
+    }
+    await stopMission(id, rex);
+    console.log(`Mission stopped: ${id}`);
+    return 0;
+  }
+
+  if (op === 'attach') {
+    const id = args[1];
+    if (!id) {
+      console.error('Usage: crew mission attach <id>');
+      return 2;
+    }
+    await attachMission(id, rex);
+    return 0;
+  }
+
+  console.error(`Unknown mission command: ${op}`);
+  return 2;
+}
+
+async function handleDaemon(args: string[]): Promise<number> {
+  const missionId = args[0];
+  console.log(`[crew daemon] running for mission: ${missionId || 'unknown'}`);
+  return new Promise<number>((resolve) => {
+    process.on('SIGTERM', () => resolve(0));
+    process.on('SIGINT', () => resolve(0));
+  });
+}
+
+async function handleTui(args: string[]): Promise<number> {
+  const missionId = args[0];
+  console.log(`[crew tui] running for mission: ${missionId || 'unknown'}`);
+  return new Promise<number>((resolve) => {
+    process.on('SIGTERM', () => resolve(0));
+    process.on('SIGINT', () => resolve(0));
+  });
+}
+
