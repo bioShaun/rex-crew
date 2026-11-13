@@ -16,15 +16,24 @@ export interface DeliveryContext {
   confirmWindow?: number;
 }
 
-export async function getBlockStatus(
+export interface BlockStatusDetail {
+  state?: string;
+  msg?: string;
+}
+
+export async function getBlockStatusDetail(
   rex: RexAdapter,
   session: string,
   blockId: string
-): Promise<string | undefined> {
+): Promise<BlockStatusDetail | undefined> {
   try {
     const res = await rex.callBlock(session, blockId, 'program_status');
     const rec = res?.records?.[0] || res;
-    return rec?.state;
+    if (!rec) return undefined;
+    return {
+      state: rec.state,
+      msg: rec.msg,
+    };
   } catch {
     return undefined;
   }
@@ -43,7 +52,6 @@ export async function executeDelivery(
 
   // 1. 记录投递前快照
   const preCapture = await ctx.rex.capture(ctx.session, ctx.blockId, { trim: true });
-  const preStatus = await getBlockStatus(ctx.rex, ctx.session, ctx.blockId);
 
   // 2. 发送一行 ASCII 文本
   await ctx.rex.sendText(ctx.session, ctx.blockId, noticeText);
@@ -55,43 +63,43 @@ export async function executeDelivery(
   // 4. 在 CONFIRM_WINDOW 内收集证据
   // 定期轮询检查是否已 confirmed
   const startTime = ctx.clock.now();
-  let confirmed = false;
-  let enterRetried = false;
+  let lastHasResidual: boolean | undefined;
 
   while (ctx.clock.now() - startTime < confirmWindow) {
     await ctx.clock.sleep(100);
 
-    const currentStatus = await getBlockStatus(ctx.rex, ctx.session, ctx.blockId);
+    const currentStatus = (await getBlockStatusDetail(ctx.rex, ctx.session, ctx.blockId))?.state;
     if (currentStatus === 'working') {
       return { result: 'confirmed', enterRetried: false };
     }
 
     const currentCapture = await ctx.rex.capture(ctx.session, ctx.blockId, { trim: true });
-    const isResidual = checkNoticeResidual(currentCapture, noticeText, composerRows);
+    lastHasResidual = checkNoticeResidual(currentCapture, noticeText, composerRows);
 
-    if (!isResidual && currentCapture !== preCapture) {
+    if (!lastHasResidual && currentCapture !== preCapture) {
       // notice 从底部区域消失且屏幕有更新
       return { result: 'confirmed', enterRetried: false };
     }
   }
 
-  // 确认窗口结束，做最终判定
-  const endStatus = await getBlockStatus(ctx.rex, ctx.session, ctx.blockId);
-  if (endStatus === 'working') {
-    return { result: 'confirmed', enterRetried: false };
+  // 确认窗口结束，做最终判定（仅在循环未执行时兜底采集一次）
+  let hasResidual = lastHasResidual;
+  if (hasResidual === undefined) {
+    const endStatus = (await getBlockStatusDetail(ctx.rex, ctx.session, ctx.blockId))?.state;
+    if (endStatus === 'working') {
+      return { result: 'confirmed', enterRetried: false };
+    }
+    const endCapture = await ctx.rex.capture(ctx.session, ctx.blockId, { trim: true });
+    hasResidual = checkNoticeResidual(endCapture, noticeText, composerRows);
   }
-
-  const endCapture = await ctx.rex.capture(ctx.session, ctx.blockId, { trim: true });
-  const hasResidual = checkNoticeResidual(endCapture, noticeText, composerRows);
 
   if (hasResidual) {
     // notice 仍在底部输入区域、状态没变 -> 立即补发一次 enter
-    enterRetried = true;
     await ctx.rex.sendKey(ctx.session, ctx.blockId, 'enter');
 
     // 补发后短暂停留复核
     await ctx.clock.sleep(200);
-    const postStatus = await getBlockStatus(ctx.rex, ctx.session, ctx.blockId);
+    const postStatus = (await getBlockStatusDetail(ctx.rex, ctx.session, ctx.blockId))?.state;
     if (postStatus === 'working') {
       return { result: 'confirmed', enterRetried: true };
     }
@@ -123,10 +131,12 @@ export async function retryLeftoverEnter(
   await ctx.rex.sendKey(ctx.session, ctx.blockId, 'enter');
 
   const startTime = ctx.clock.now();
+  let checkedInLoop = false;
   while (ctx.clock.now() - startTime < confirmWindow) {
     await ctx.clock.sleep(100);
+    checkedInLoop = true;
 
-    const currentStatus = await getBlockStatus(ctx.rex, ctx.session, ctx.blockId);
+    const currentStatus = (await getBlockStatusDetail(ctx.rex, ctx.session, ctx.blockId))?.state;
     if (currentStatus === 'working') {
       return { result: 'confirmed' };
     }
@@ -137,15 +147,17 @@ export async function retryLeftoverEnter(
     }
   }
 
-  const endStatus = await getBlockStatus(ctx.rex, ctx.session, ctx.blockId);
-  if (endStatus === 'working') {
-    return { result: 'confirmed' };
+  if (!checkedInLoop) {
+    const endStatus = (await getBlockStatusDetail(ctx.rex, ctx.session, ctx.blockId))?.state;
+    if (endStatus === 'working') {
+      return { result: 'confirmed' };
+    }
+
+    const endCapture = await ctx.rex.capture(ctx.session, ctx.blockId, { trim: true });
+    if (!checkNoticeResidual(endCapture, noticeText, composerRows)) {
+      return { result: 'unverified' };
+    }
   }
 
-  const endCapture = await ctx.rex.capture(ctx.session, ctx.blockId, { trim: true });
-  if (checkNoticeResidual(endCapture, noticeText, composerRows)) {
-    return { result: 'unsubmitted' };
-  }
-
-  return { result: 'unverified' };
+  return { result: 'unsubmitted' };
 }

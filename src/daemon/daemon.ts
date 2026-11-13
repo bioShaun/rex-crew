@@ -4,17 +4,18 @@ import type { RexAdapter, RexSubscription } from '../rex/adapter.js';
 import { CliRexAdapter } from '../rex/cli.js';
 import { type Clock, SystemClock } from './clock.js';
 import { acquireDaemonLock, type DaemonLock } from './lock.js';
-import { determineReadiness, type MemberReadiness } from './readiness.js';
+import { determineReadiness } from './readiness.js';
 import {
   executeDelivery,
   retryLeftoverEnter,
-  getBlockStatus,
+  getBlockStatusDetail,
   type DeliveryContext,
 } from './delivery.js';
 import { computeMissionState, type MissionState } from './status.js';
 import { findMission, type MissionContext } from '../core/mission.js';
 import { appendEvent, readEvents, type CrewEvent } from '../core/events.js';
 import { projectInbox } from '../core/inbox.js';
+import { loadConfig, type ConfigBundle } from '../core/config.js';
 
 export interface DaemonOptions {
   missionId?: string;
@@ -22,6 +23,7 @@ export interface DaemonOptions {
   crewHome?: string;
   rex?: RexAdapter;
   clock?: Clock;
+  config?: ConfigBundle;
 }
 
 interface MemberTrackState {
@@ -31,6 +33,7 @@ interface MemberTrackState {
   blockId: string;
   joinedSeq: number;
   composerRows: number;
+  left: boolean;
 
   hasSeenIdle: boolean;
   startTime: number;
@@ -44,11 +47,15 @@ interface MemberTrackState {
 
   unreadCount: number;
   unreadSince: number | null;
-  lastDeliveryAttemptAt: number;
   stuckWarned: boolean;
 
   hasDeliveredBriefNotice: boolean;
   isDelivering: boolean;
+  unverifiedRetryAfter: number;
+
+  lastRecordedStatus?: string;
+  lastRecordedStatusMsg?: string;
+  lastStatusEventAt: number;
 }
 
 export class MissionDaemon {
@@ -64,12 +71,15 @@ export class MissionDaemon {
   private lastMissionState: MissionState | null = null;
   private allMembersIdleSince: number | null = null;
   private lastMessageSeq: number = 0;
+  private config: ConfigBundle;
 
   private eventsWatcher: fs.FSWatcher | null = null;
   private rexSub: RexSubscription | null = null;
   private pollTimerId: any = null;
   private reconcileTimerId: any = null;
   private stopped = false;
+  private eventsRefreshRunning = false;
+  private eventsRefreshPending = false;
 
   constructor(options: DaemonOptions) {
     this.context = findMission({
@@ -80,16 +90,15 @@ export class MissionDaemon {
     this.missionId = this.context.id;
     this.rex = options.rex || new CliRexAdapter();
     this.clock = options.clock || new SystemClock();
+    this.config = options.config || loadConfig({ cwd: this.context.cwd });
 
     // Determine Rex session label
     let session = `crew-${this.missionId}`;
-    if (fs.existsSync(this.context.missionJsonPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(this.context.missionJsonPath, 'utf-8'));
-        if (parsed.sessionLabel) session = parsed.sessionLabel;
-        else if (parsed.rexSessionId) session = parsed.rexSessionId;
-      } catch {}
-    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.context.missionJsonPath, 'utf-8'));
+      if (parsed.sessionLabel) session = parsed.sessionLabel;
+      else if (parsed.rexSessionId) session = parsed.rexSessionId;
+    } catch {}
     this.sessionLabel = session;
   }
 
@@ -98,8 +107,9 @@ export class MissionDaemon {
     this.lock = acquireDaemonLock(this.context.daemonLockPath);
 
     // 2. 加载成员名册与历史事件，恢复积压与状态
-    await this.initMembersFromRoster();
-    this.recomputeInboxUnread();
+    const events = readEvents(this.context.eventsPath);
+    await this.initMembersFromRoster(events);
+    this.recomputeInboxUnread(events);
 
     // 3. 初始查询各成员 Rex program_status 快照
     await this.refreshBlockStatuses();
@@ -113,9 +123,9 @@ export class MissionDaemon {
 
     // 5. 日志尾随 (fs.watch + 500ms 兜底)
     try {
-      this.eventsWatcher = fs.watch(path.dirname(this.context.eventsPath), (eventType, filename) => {
+      this.eventsWatcher = fs.watch(path.dirname(this.context.eventsPath), (_eventType, filename) => {
         if (!filename || filename === 'events.ndjson') {
-          this.onEventsFileChanged();
+          void this.onEventsFileChanged();
         }
       });
     } catch {}
@@ -160,76 +170,166 @@ export class MissionDaemon {
     }, 500);
   }
 
-  private async initMembersFromRoster(): Promise<void> {
-    if (!fs.existsSync(this.context.rosterPath)) return;
+  private async initMembersFromRoster(events: CrewEvent[]): Promise<void> {
     try {
       const rosterRaw = JSON.parse(fs.readFileSync(this.context.rosterPath, 'utf-8'));
       const membersList = rosterRaw.members || [];
       const now = this.clock.now();
 
+      const leftHandles = new Set<string>();
+      for (const ev of events) {
+        if (ev.type === 'member_left' && ev.handle) {
+          leftHandles.add(ev.handle);
+        }
+      }
+
+      const positiveRows = (val: unknown): number | undefined =>
+        typeof val === 'number' && val > 0 ? val : undefined;
+
       for (const m of membersList) {
         if (!m.handle) continue;
+        const isLeft = Boolean(m.left || leftHandles.has(m.handle));
+        const cfgRows = this.config.runtimes[m.runtime || '']?.composer_rows;
+        const resolvedRows = positiveRows(m.composer_rows) ?? positiveRows(cfgRows) ?? 3;
+
         if (this.members.has(m.handle)) {
           const existing = this.members.get(m.handle)!;
           if (!existing.blockId && m.block_id) {
             existing.blockId = m.block_id;
           }
+          existing.left = isLeft;
+          existing.isBlockAlive = !isLeft && existing.isBlockAlive;
+          existing.composerRows = resolvedRows;
           continue;
         }
+
         const state: MemberTrackState = {
           handle: m.handle,
           role: m.role || '',
           runtime: m.runtime || '',
           blockId: m.block_id || '',
           joinedSeq: m.joined_seq || 0,
-          composerRows: 3,
+          composerRows: resolvedRows,
+          left: isLeft,
           hasSeenIdle: false,
           startTime: now,
           lastOutputTime: now,
           rexStatus: undefined,
-          isBlockAlive: true,
+          isBlockAlive: !isLeft,
           isLeftover: false,
           enterRetryCount: 0,
           unreadCount: 0,
           unreadSince: null,
-          lastDeliveryAttemptAt: 0,
           stuckWarned: false,
           hasDeliveredBriefNotice: false,
           isDelivering: false,
+          unverifiedRetryAfter: 0,
+          lastRecordedStatus: undefined,
+          lastRecordedStatusMsg: undefined,
+          lastStatusEventAt: 0,
         };
         this.members.set(m.handle, state);
       }
     } catch {}
   }
 
-  private async refreshBlockStatuses(): Promise<void> {
-    for (const member of this.members.values()) {
-      if (!member.blockId) continue;
-      const status = await getBlockStatus(this.rex, this.sessionLabel, member.blockId);
-      if (status) {
-        member.rexStatus = status;
-        if (status === 'idle' || status === 'done') {
-          member.hasSeenIdle = true;
-        }
+  private maybeRecordMemberStatus(
+    member: MemberTrackState,
+    state: string,
+    msg: string | undefined,
+    source: 'rex_event' | 'poll'
+  ): void {
+    if (member.left) return;
+    if (
+      state === member.lastRecordedStatus &&
+      (msg ?? '') === (member.lastRecordedStatusMsg ?? '')
+    ) {
+      return;
+    }
+
+    const now = this.clock.now();
+    const isKeyStatus =
+      state === 'failed' || state === 'needs_you' || state === 'stopped';
+    const isTransition = state !== member.lastRecordedStatus;
+
+    if (!isKeyStatus && !isTransition) {
+      if (now - member.lastStatusEventAt < 5000) {
+        return;
       }
+    }
+
+    appendEvent(this.context.eventsPath, {
+      type: 'member_status',
+      handle: member.handle,
+      state,
+      msg,
+      source,
+    });
+
+    member.lastRecordedStatus = state;
+    member.lastRecordedStatusMsg = msg;
+    member.lastStatusEventAt = now;
+  }
+
+  private async refreshBlockStatuses(): Promise<void> {
+    const activeMembers = Array.from(this.members.values()).filter(
+      (member) => member.blockId && !member.left
+    );
+    const details = await Promise.all(
+      activeMembers.map((member) =>
+        getBlockStatusDetail(this.rex, this.sessionLabel, member.blockId)
+      )
+    );
+    for (let i = 0; i < activeMembers.length; i++) {
+      const member = activeMembers[i];
+      const detail = details[i];
+      if (!detail?.state) continue;
+      member.rexStatus = detail.state;
+      if (detail.state === 'idle' || detail.state === 'done') {
+        member.hasSeenIdle = true;
+      }
+      this.maybeRecordMemberStatus(member, detail.state, detail.msg, 'poll');
     }
   }
 
   private async onEventsFileChanged(): Promise<void> {
-    await this.initMembersFromRoster();
-    this.recomputeInboxUnread();
-    this.updateMissionState();
-    await this.checkAndDeliver();
+    if (this.stopped) return;
+    if (this.eventsRefreshRunning) {
+      this.eventsRefreshPending = true;
+      return;
+    }
+    this.eventsRefreshRunning = true;
+    try {
+      do {
+        this.eventsRefreshPending = false;
+        if (this.stopped) return;
+        const events = readEvents(this.context.eventsPath);
+        await this.initMembersFromRoster(events);
+        this.recomputeInboxUnread(events);
+        this.updateMissionState(events);
+        await this.checkAndDeliver();
+      } while (this.eventsRefreshPending && !this.stopped);
+    } finally {
+      this.eventsRefreshRunning = false;
+    }
   }
 
-  private recomputeInboxUnread(): void {
-    const events = readEvents(this.context.eventsPath);
+  private recomputeInboxUnread(events: CrewEvent[]): void {
     const now = this.clock.now();
 
     for (const member of this.members.values()) {
+      if (member.left) {
+        member.unreadCount = 0;
+        member.unreadSince = null;
+        continue;
+      }
       const projection = projectInbox(events, member.handle, member.joinedSeq);
       const prevUnread = member.unreadCount;
       member.unreadCount = projection.unread.length;
+
+      if (member.unreadCount > prevUnread) {
+        member.unverifiedRetryAfter = 0;
+      }
 
       if (member.unreadCount > 0) {
         if (member.unreadSince === null) {
@@ -238,9 +338,7 @@ export class MissionDaemon {
       } else {
         // §7.4: 成员 msg read 清空积压后取消等待中的尝试
         member.unreadSince = null;
-        member.isLeftover = false;
-        member.enterRetryCount = 0;
-        member.leftoverNoticeText = undefined;
+        this.clearLeftoverState(member);
         member.stuckWarned = false;
       }
     }
@@ -260,40 +358,63 @@ export class MissionDaemon {
   private handleRexEvent(ev: any): void {
     // 处理 program_status_changed
     const blockEv = ev?.payload?.event;
-    if (blockEv?.type === 'block_event' && blockEv?.name === 'program_status_changed') {
-      const blockId = blockEv.payload?.block_id;
-      const record = blockEv.payload?.payload?.record;
-      if (blockId && record?.state) {
-        for (const member of this.members.values()) {
-          if (member.blockId === blockId) {
-            member.rexStatus = record.state;
-            if (record.state === 'idle' || record.state === 'done') {
-              member.hasSeenIdle = true;
-            }
-            member.lastOutputTime = this.clock.now();
-            this.checkAndDeliver();
-            this.updateMissionState();
-            break;
-          }
-        }
+    const evName = blockEv?.payload?.name || blockEv?.name;
+    if (blockEv?.type !== 'block_event' || evName !== 'program_status_changed') {
+      return;
+    }
+    const blockId = blockEv.payload?.block_id || blockEv.block_id;
+    const record = blockEv.payload?.payload?.record;
+    if (!blockId || !record?.state) {
+      return;
+    }
+    for (const member of this.members.values()) {
+      if (member.blockId !== blockId) continue;
+      if (member.left) break;
+      member.rexStatus = record.state;
+      if (record.state === 'idle' || record.state === 'done') {
+        member.hasSeenIdle = true;
+        member.unverifiedRetryAfter = 0;
       }
+      member.lastOutputTime = this.clock.now();
+      this.maybeRecordMemberStatus(member, record.state, record.msg, 'rex_event');
+      void this.checkAndDeliver();
+      this.updateMissionState();
+      break;
     }
   }
 
   private async tick(): Promise<void> {
-    await this.initMembersFromRoster();
-    this.recomputeInboxUnread();
-    this.updateMissionState();
+    const events = readEvents(this.context.eventsPath);
+    await this.initMembersFromRoster(events);
+    this.recomputeInboxUnread(events);
     await this.refreshBlockStatuses();
     await this.checkAndDeliver();
-    this.updateMissionState();
+    this.updateMissionState(events);
+  }
+
+  private buildDeliveryContext(member: MemberTrackState): DeliveryContext {
+    return {
+      session: this.sessionLabel,
+      blockId: member.blockId,
+      handle: member.handle,
+      missionId: this.missionId,
+      rex: this.rex,
+      clock: this.clock,
+      composerRows: member.composerRows,
+    };
+  }
+
+  private clearLeftoverState(member: MemberTrackState): void {
+    member.isLeftover = false;
+    member.enterRetryCount = 0;
+    member.leftoverNoticeText = undefined;
   }
 
   private async checkAndDeliver(): Promise<void> {
     const now = this.clock.now();
 
     for (const member of this.members.values()) {
-      if (member.isDelivering) {
+      if (member.left || member.isDelivering) {
         continue;
       }
 
@@ -311,6 +432,10 @@ export class MissionDaemon {
         now
       );
 
+      if (readiness === 'gone') {
+        continue;
+      }
+
       // 处理 leftover 补回车 (§7.4)
       if (member.isLeftover) {
         // §7.4: 只在 ready 时补回车，且每条 notice 合计最多补 2 次
@@ -320,42 +445,21 @@ export class MissionDaemon {
           member.leftoverNoticeText
         ) {
           member.isDelivering = true;
-          const ctx: DeliveryContext = {
-            session: this.sessionLabel,
-            blockId: member.blockId,
-            handle: member.handle,
-            missionId: this.missionId,
-            rex: this.rex,
-            clock: this.clock,
-            composerRows: member.composerRows,
-          };
-
-          try {
-            const res = await retryLeftoverEnter(member.leftoverNoticeText, ctx);
-            if (res.result === 'confirmed') {
-              member.isLeftover = false;
-              member.enterRetryCount = 0;
-              member.leftoverNoticeText = undefined;
-              this.recordDelivery(member.handle, 'confirmed');
-            } else {
-              member.enterRetryCount++;
-            }
-          } finally {
-            member.isDelivering = false;
-          }
+          void this.runLeftoverTask(member, this.buildDeliveryContext(member));
         }
         // leftover 期间绝对不敲新文本
         continue;
       }
 
-      // §7.3: 1. 重读未读数，为 0 则放弃
-      const needsDelivery = member.unreadCount > 0;
-      if (!needsDelivery) {
+      const needsBrief = !member.hasDeliveredBriefNotice;
+      const needsUnread = member.unreadCount > 0;
+      if (!needsBrief && !needsUnread) {
         continue;
       }
 
-      // 有积压超时告警 (§7.3 HOLD_WARN_AFTER 120s)
+      // 有积压超时告警 (§7.3 HOLD_WARN_AFTER 120s) - 仅在有未读消息积压时
       if (
+        needsUnread &&
         member.unreadSince !== null &&
         now - member.unreadSince >= 120000 &&
         !member.stuckWarned
@@ -364,48 +468,61 @@ export class MissionDaemon {
         member.stuckWarned = true;
       }
 
-      // 只有在 ready 时才投递文本
-      if (readiness !== 'ready') {
+      // 只有在 ready 且未处于 unverified 退避冷却期内才投递文本
+      if (readiness !== 'ready' || now < member.unverifiedRetryAfter) {
         continue;
       }
 
       // 构造 notice 文本
-      const noticeText = `[crew] ${member.unreadCount} new messages - run: crew msg read`;
+      const noticeText = needsBrief
+        ? `[crew] you are @${member.handle} in mission ${this.missionId} - run: crew brief`
+        : `[crew] ${member.unreadCount} new messages - run: crew msg read`;
 
       member.isDelivering = true;
-      const ctx: DeliveryContext = {
-        session: this.sessionLabel,
-        blockId: member.blockId,
-        handle: member.handle,
-        missionId: this.missionId,
-        rex: this.rex,
-        clock: this.clock,
-        composerRows: member.composerRows,
-      };
+      void this.runDeliveryTask(member, noticeText, this.buildDeliveryContext(member));
+    }
+  }
 
-      try {
-        const res = await executeDelivery(noticeText, ctx);
-        member.lastDeliveryAttemptAt = now;
-
-        if (res.result === 'confirmed') {
-          member.hasDeliveredBriefNotice = true;
-          member.isLeftover = false;
-          member.enterRetryCount = 0;
-          member.leftoverNoticeText = undefined;
-          this.recordDelivery(member.handle, 'confirmed');
-        } else if (res.result === 'unsubmitted') {
-          member.hasDeliveredBriefNotice = true;
-          member.isLeftover = true;
-          member.enterRetryCount = 1;
-          member.leftoverNoticeText = noticeText;
-          this.recordDelivery(member.handle, 'unsubmitted');
-        } else {
-          // unverified: 保留积压，等下一次 idle 事件或退避
-          member.lastDeliveryAttemptAt = now;
-        }
-      } finally {
-        member.isDelivering = false;
+  private async runLeftoverTask(member: MemberTrackState, ctx: DeliveryContext): Promise<void> {
+    try {
+      const res = await retryLeftoverEnter(member.leftoverNoticeText!, ctx);
+      if (this.stopped) return;
+      if (res.result === 'confirmed') {
+        this.clearLeftoverState(member);
+        this.recordDelivery(member.handle, 'confirmed');
+      } else {
+        member.enterRetryCount++;
       }
+    } finally {
+      member.isDelivering = false;
+    }
+  }
+
+  private async runDeliveryTask(
+    member: MemberTrackState,
+    noticeText: string,
+    ctx: DeliveryContext
+  ): Promise<void> {
+    try {
+      const res = await executeDelivery(noticeText, ctx);
+      if (this.stopped) return;
+
+      if (res.result === 'confirmed') {
+        member.hasDeliveredBriefNotice = true;
+        this.clearLeftoverState(member);
+        this.recordDelivery(member.handle, 'confirmed');
+      } else if (res.result === 'unsubmitted') {
+        member.hasDeliveredBriefNotice = true;
+        member.isLeftover = true;
+        member.enterRetryCount = 1;
+        member.leftoverNoticeText = noticeText;
+        this.recordDelivery(member.handle, 'unsubmitted');
+      } else {
+        // unverified: 保留积压，等下一次 idle 事件或 30s 退避
+        member.unverifiedRetryAfter = this.clock.now() + 30000;
+      }
+    } finally {
+      member.isDelivering = false;
     }
   }
 
@@ -424,8 +541,8 @@ export class MissionDaemon {
     });
   }
 
-  private updateMissionState(): void {
-    const events = readEvents(this.context.eventsPath);
+  private updateMissionState(eventsInput?: CrewEvent[]): void {
+    const events = eventsInput ?? readEvents(this.context.eventsPath);
     const now = this.clock.now();
 
     // 检查是否有未回答问题，并检测是否有任何新消息到达
@@ -460,6 +577,7 @@ export class MissionDaemon {
     let allIdle = true;
 
     for (const m of this.members.values()) {
+      if (m.left) continue;
       if (m.isBlockAlive) {
         anyRunning = true;
       }
