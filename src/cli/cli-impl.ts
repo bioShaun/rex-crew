@@ -8,10 +8,21 @@ import {
   showMission,
   stopMission,
   attachMission,
+  filterFeedEvents,
+  formatFeedEventLine,
+  followMissionFeed,
+  addRoleToMission,
+  removeRoleFromMission,
 } from '../core/mission.js';
 import type { RexAdapter } from '../rex/adapter.js';
 import { CliRexAdapter } from '../rex/cli.js';
-import { appendEvent, readEvents } from '../core/events.js';
+import {
+  appendEvent,
+  readEvents,
+  type AnswerEvent,
+  type CrewEvent,
+  type QuestionEvent,
+} from '../core/events.js';
 import { parseRecipients } from '../core/address.js';
 import { projectInbox } from '../core/inbox.js';
 import { runDaemon } from '../daemon/daemon.js';
@@ -54,6 +65,9 @@ export async function main(args: string[], rexAdapter?: RexAdapter): Promise<num
     }
   } catch (err: any) {
     console.error(err.message || String(err));
+    if (typeof err?.exitCode === 'number') {
+      return err.exitCode;
+    }
     return 1;
   }
 }
@@ -67,6 +81,9 @@ Usage:
   crew mission show <id> [--json]
   crew mission stop <id>
   crew mission attach <id>
+  crew mission feed [<id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]
+  crew mission add-role <role> [--handle <h>] [--runtime <r>] [--task <text>] [--mission <id>]
+  crew mission remove-role <handle> [--mission <id>]
   crew msg post [--to <handle>]... [--file <path>] [--report <path>] [text]
   crew msg read [--all] [--since <seq>] [--from <handle>]
   crew ask "question" --choice <A> --choice <B> ...
@@ -234,7 +251,8 @@ Options:
   console.log('Roster:');
   for (const m of roster.members) {
     const isCurrent = m.handle === currentHandle ? ' (you)' : '';
-    console.log(`  @${m.handle}${isCurrent} - ${m.role} [${m.runtime}]`);
+    const leftPart = m.left ? ' [left]' : '';
+    console.log(`  @${m.handle}${isCurrent} - ${m.role} [${m.runtime}]${leftPart}`);
   }
   return 0;
 }
@@ -340,17 +358,14 @@ Options:
   }
 
   const ctx = findMission({ missionId });
-  let knownHandles: string[] = [];
-  if (fs.existsSync(ctx.rosterPath)) {
-    try {
-      const roster = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
-      knownHandles = roster.members.map((m: any) => m.handle);
-    } catch {}
-  }
+  const knownHandles = readRosterMembers(ctx.rosterPath)
+    .filter((m) => !m.left && m.handle)
+    .map((m) => m.handle);
 
+  const allowedHandles = knownHandles.length > 0 ? [...knownHandles, 'human'] : [];
   let recipients: string[];
   try {
-    recipients = parseRecipients(body, explicitTo.length > 0 ? explicitTo : undefined, knownHandles);
+    recipients = parseRecipients(body, explicitTo.length > 0 ? explicitTo : undefined, allowedHandles);
   } catch (err: any) {
     console.error(`Error: ${err.message}`);
     return 2;
@@ -409,35 +424,32 @@ Options:
   const handle = process.env.CREW_HANDLE || 'human';
   const events = readEvents(ctx.eventsPath);
 
-  let joinedSeq = 0;
-  if (fs.existsSync(ctx.rosterPath)) {
-    try {
-      const roster = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
-      const me = roster.members.find((m: any) => m.handle === handle);
-      if (me && typeof me.joined_seq === 'number') {
-        joinedSeq = me.joined_seq;
-      }
-    } catch {}
-  }
+  const me = readRosterMembers(ctx.rosterPath).find((m) => m.handle === handle);
+  const joinedSeq = me && typeof me.joined_seq === 'number' ? me.joined_seq : 0;
 
   // §5.3: --since / --from 只用于查看，不确认
   if (sinceSeq !== undefined || fromHandle !== undefined) {
-    let filtered = events.filter((e) => e.type === 'message' || e.type === 'answer');
-    if (sinceSeq !== undefined) {
-      filtered = filtered.filter((e) => e.seq >= sinceSeq!);
-    }
-    if (fromHandle !== undefined) {
-      filtered = filtered.filter((e) => e.from === fromHandle);
-    }
+    const filtered = events.filter(
+      (e) =>
+        (e.type === 'message' || e.type === 'answer') &&
+        (sinceSeq === undefined || e.seq >= sinceSeq) &&
+        (fromHandle === undefined || e.from === fromHandle)
+    );
 
     if (filtered.length === 0) {
       console.log('No messages matching filter.');
-      return 0;
+    } else {
+      for (const e of filtered) {
+        const toStr = (e as any).to?.length ? (e as any).to.map((t: string) => `@${t}`).join(', ') : 'all';
+        console.log(`[#${e.seq}] ${e.ts} @${e.from} -> ${toStr}\n  ${(e as any).body || ''}`);
+      }
     }
 
-    for (const e of filtered) {
-      const toStr = (e as any).to?.length ? (e as any).to.map((t: string) => `@${t}`).join(', ') : 'all';
-      console.log(`[#${e.seq}] ${e.ts} @${e.from} -> ${toStr}\n  ${(e as any).body || ''}`);
+    const proj = projectInbox(events, handle, joinedSeq);
+    if (proj.unread.length > 0) {
+      console.error(
+        `Note: ${proj.unread.length} unread message(s) remain. Run "crew msg read" without --since/--from to read and acknowledge them.`
+      );
     }
     return 0;
   }
@@ -555,6 +567,48 @@ Options:
   return 0;
 }
 
+function readRosterMembers(
+  rosterPath: string
+): Array<{ handle: string; left?: boolean; joined_seq?: number }> {
+  try {
+    const roster = JSON.parse(fs.readFileSync(rosterPath, 'utf-8'));
+    return Array.isArray(roster?.members) ? roster.members : [];
+  } catch {
+    return [];
+  }
+}
+
+function summarizeQuestions(events: CrewEvent[]): {
+  questions: QuestionEvent[];
+  answeredQids: Set<number>;
+  pending: QuestionEvent[];
+} {
+  const questions: QuestionEvent[] = [];
+  const answeredQids = new Set<number>();
+  for (const ev of events) {
+    if (ev.type === 'question') {
+      questions.push(ev as QuestionEvent);
+    } else if (ev.type === 'answer') {
+      answeredQids.add((ev as AnswerEvent).qid);
+    }
+  }
+  const pending = questions.filter((q) => !answeredQids.has(q.qid || q.seq));
+  return { questions, answeredQids, pending };
+}
+
+function formatPendingQuestions(pending: QuestionEvent[]): string {
+  if (pending.length === 0) {
+    return 'No pending questions.';
+  }
+  return pending
+    .map((q) => {
+      const qid = q.qid || q.seq;
+      const choicesStr = q.choices?.length ? ` [${q.choices.join(' / ')}]` : '';
+      return `  #${qid} (@${q.from}): ${q.body}${choicesStr}`;
+    })
+    .join('\n');
+}
+
 // ------------------- crew answer -------------------
 async function handleAnswer(args: string[]): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
@@ -595,16 +649,25 @@ Options:
 
   const ctx = findMission({ missionId });
   const events = readEvents(ctx.eventsPath);
-  const questionEvent = events.find((e) => e.type === 'question' && (e.qid === qid || e.seq === qid));
+  const { questions, answeredQids, pending } = summarizeQuestions(events);
+  const questionEvent = questions.find((q) => q.qid === qid || q.seq === qid);
+
+  const failWithPending = (reason: string): number => {
+    console.error(reason);
+    console.error('Pending questions:\n' + formatPendingQuestions(pending));
+    return 1;
+  };
 
   if (!questionEvent) {
-    console.error(`Question #${qid} not found.`);
-    return 1;
+    return failWithPending(`Question #${qid} not found.`);
+  }
+  if (answeredQids.has(qid)) {
+    return failWithPending(`Question #${qid} is already answered.`);
   }
 
   // Resolve choice (by 1-based index or matching text)
   let resolvedChoice = choiceInput;
-  const choices = (questionEvent as any).choices;
+  const choices = questionEvent.choices;
   if (Array.isArray(choices) && choices.length > 0) {
     const num = parseInt(choiceInput, 10);
     if (!isNaN(num) && num >= 1 && num <= choices.length) {
@@ -634,11 +697,14 @@ async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
     console.log(`Usage: crew mission <subcommand> [options]
 
 Subcommands:
-  start     Start a new mission
-  ls        List all missions
-  show      Show mission details and recent warnings
-  stop      Stop a mission
-  attach    Focus to mission console in Rex
+  start        Start a new mission
+  ls           List all missions
+  show         Show mission details and recent warnings
+  stop         Stop a mission
+  attach       Focus to mission console in Rex
+  feed         View or follow mission events feed
+  add-role     Add a new role member to the running mission
+  remove-role  Remove a role member from the running mission
 `);
     return 0;
   }
@@ -733,11 +799,19 @@ Options:
       console.log(`Mission: ${detail.id}`);
       console.log(`Title:   ${detail.title}`);
       console.log(`Status:  ${detail.status}`);
+      console.log(`State:   ${detail.missionState || 'unknown'}`);
       console.log(`CWD:     ${detail.cwd}`);
       console.log(`Rex:     ${detail.rexSessionId}`);
       console.log('Members:');
       for (const m of detail.roster) {
-        console.log(`  - @${m.handle} (${m.role}, ${m.runtime}) block: ${m.block_id || '(none)'}`);
+        const st = detail.memberStatuses[m.handle];
+        let stPart = 'unknown';
+        if (m.left) {
+          stPart = 'left';
+        } else if (st) {
+          stPart = st.msg ? `${st.state} (${st.msg})` : st.state;
+        }
+        console.log(`  - @${m.handle} (${m.role}, ${m.runtime}) [${stPart}] block: ${m.block_id || '(none)'}`);
       }
       console.log('\nRECENT WARNINGS:');
       if (detail.warnings && detail.warnings.length > 0) {
@@ -787,6 +861,234 @@ Arguments:
       return 2;
     }
     await attachMission(id, rex);
+    return 0;
+  }
+
+  if (op === 'feed') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(`Usage: crew mission feed [<id>] [--mission <id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]
+
+Options:
+  --mission <id>      Target mission ID
+  --follow            Follow feed in real time
+  --types <t1,t2>     Filter event types (comma-separated)
+  --from <handle>     Filter events from specific handle
+  --since <seq>       Filter events since seq (inclusive)
+  --json              Output raw NDJSON
+`);
+      return 0;
+    }
+    let missionId: string | undefined;
+    let follow = false;
+    let types: string[] | undefined;
+    let from: string | undefined;
+    let since: number | undefined;
+    let asJson = false;
+    const positional: string[] = [];
+
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--mission' && args[i + 1]) {
+        missionId = args[++i];
+      } else if (a === '--follow') {
+        follow = true;
+      } else if (a === '--types') {
+        if (!args[i + 1] || args[i + 1].startsWith('-')) {
+          console.error('Error: --types requires a comma-separated list of types');
+          return 2;
+        }
+        types = args[++i].split(',').map((s) => s.trim()).filter(Boolean);
+      } else if (a === '--from' && args[i + 1]) {
+        from = args[++i].replace(/^@/, '');
+      } else if (a === '--since' && args[i + 1]) {
+        const parsedSince = parseInt(args[++i], 10);
+        if (isNaN(parsedSince) || parsedSince < 0) {
+          console.error('Error: --since must be a non-negative integer');
+          return 2;
+        }
+        since = parsedSince;
+      } else if (a === '--json') {
+        asJson = true;
+      } else if (!a.startsWith('-')) {
+        positional.push(a);
+      }
+    }
+
+    if (!missionId && positional.length > 0) {
+      missionId = positional[0];
+    }
+
+    const ctx = findMission({ missionId });
+    if (!fs.existsSync(ctx.eventsPath)) {
+      console.error(`Events not found at ${ctx.eventsPath}`);
+      return 1;
+    }
+
+    const printFeedEvent = (ev: CrewEvent): void => {
+      if (asJson) {
+        console.log(JSON.stringify(ev));
+      } else {
+        console.log(`[#${ev.seq}] ${ev.ts.slice(11, 19)} ${formatFeedEventLine(ev)}`);
+      }
+    };
+
+    if (follow) {
+      const controller = new AbortController();
+      const shutdown = () => controller.abort();
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+      try {
+        await followMissionFeed(ctx.eventsPath, {
+          types,
+          from,
+          since,
+          signal: controller.signal,
+          onEvent: printFeedEvent,
+        });
+      } finally {
+        process.off('SIGINT', shutdown);
+        process.off('SIGTERM', shutdown);
+      }
+      return 0;
+    }
+
+    const events = readEvents(ctx.eventsPath);
+    const filtered = filterFeedEvents(events, { types, from, since });
+    for (const ev of filtered) {
+      printFeedEvent(ev);
+    }
+    return 0;
+  }
+
+  const resolvePositionalTarget = (
+    positional: string[],
+    flagMissionId: string | undefined,
+    flagTarget: string
+  ): { missionId: string | undefined; target: string } => {
+    if (flagTarget || positional.length === 0) {
+      return { missionId: flagMissionId, target: flagTarget };
+    }
+    if (positional.length === 1) {
+      return { missionId: flagMissionId, target: positional[0] };
+    }
+    if (!flagMissionId) {
+      return { missionId: positional[0], target: positional[1] };
+    }
+    return { missionId: flagMissionId, target: positional[0] };
+  };
+
+  if (op === 'add-role') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(`Usage: crew mission add-role <role> [--mission <id>] [--handle <h>] [--runtime <r>] [--task <text>] [--arg <arg>]...
+
+Arguments:
+  <role>              Role name to add
+
+Options:
+  --mission <id>      Target mission ID
+  --handle <h>        Explicit handle (default: role name)
+  --runtime <r>       Runtime override
+  --task <text>       Initial task description for this role
+  --arg <arg>         Extra command argument (repeatable)
+  --args <a,b...>     Extra arguments comma-separated
+`);
+      return 0;
+    }
+
+    let missionId: string | undefined;
+    let role = '';
+    let handle: string | undefined;
+    let runtime: string | undefined;
+    let task: string | undefined;
+    const extraArgs: string[] = [];
+    const positional: string[] = [];
+
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--mission' && args[i + 1]) {
+        missionId = args[++i];
+      } else if (a === '--role' && args[i + 1]) {
+        role = args[++i];
+      } else if (a === '--handle' && args[i + 1]) {
+        handle = args[++i];
+      } else if (a === '--runtime' && args[i + 1]) {
+        runtime = args[++i];
+      } else if (a === '--task' && args[i + 1]) {
+        task = args[++i];
+      } else if (a === '--arg' && args[i + 1]) {
+        extraArgs.push(args[++i]);
+      } else if (a === '--args' && args[i + 1]) {
+        extraArgs.push(...args[++i].split(','));
+      } else if (!a.startsWith('-')) {
+        positional.push(a);
+      }
+    }
+
+    ({ missionId, target: role } = resolvePositionalTarget(positional, missionId, role));
+
+    if (!role) {
+      console.error('Usage: crew mission add-role <role> [--mission <id>] [--handle <h>] [--runtime <r>] [--task <text>]');
+      return 2;
+    }
+
+    const res = await addRoleToMission(
+      {
+        missionId: missionId || '',
+        role,
+        handle,
+        runtime,
+        args: extraArgs.length > 0 ? extraArgs : undefined,
+        task,
+      },
+      rex
+    );
+    console.log(`Added @${res.member.handle} (${res.member.role}, ${res.member.runtime}) to mission ${res.missionId}`);
+    return 0;
+  }
+
+  if (op === 'remove-role') {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(`Usage: crew mission remove-role <handle> [--mission <id>]
+
+Arguments:
+  <handle>            Handle of the member to remove
+
+Options:
+  --mission <id>      Target mission ID
+`);
+      return 0;
+    }
+
+    let missionId: string | undefined;
+    let targetHandle = '';
+    const positional: string[] = [];
+
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--mission' && args[i + 1]) {
+        missionId = args[++i];
+      } else if (a === '--handle' && args[i + 1]) {
+        targetHandle = args[++i];
+      } else if (!a.startsWith('-')) {
+        positional.push(a);
+      }
+    }
+
+    ({ missionId, target: targetHandle } = resolvePositionalTarget(positional, missionId, targetHandle));
+
+    if (!targetHandle) {
+      console.error('Usage: crew mission remove-role <handle> [--mission <id>]');
+      return 2;
+    }
+
+    const res = await removeRoleFromMission(
+      {
+        missionId: missionId || '',
+        handle: targetHandle.replace(/^@/, ''),
+      },
+      rex
+    );
+    console.log(`Removed @${res.handle} from mission ${res.missionId}`);
     return 0;
   }
 
