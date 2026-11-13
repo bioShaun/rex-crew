@@ -1,7 +1,12 @@
 import { describe, it, expect, beforeEach } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { loadConfig, validateCrew } from '../src/core/config.js';
+import {
+  loadConfig,
+  validateCrew,
+  validateHandleSyntax,
+  resolveRoleMember,
+} from '../src/core/config.js';
 
 const TEST_DIR = path.resolve(process.cwd(), '.tmp-test', 'config-test');
 
@@ -159,6 +164,58 @@ describe('config.ts (§4 Configuration & Validation)', () => {
         slot: [{ role: 'planner', runtime: 'broken_bin' }],
       });
       expect(() => validateCrew('broken_runtime_cmd', bundle)).toThrow(/not found in PATH/i);
+    });
+  });
+
+  describe('Todo 1 & S5 additions (validateHandleSyntax, resolveRoleMember, composer_rows, queues_input_mid_turn)', () => {
+    it('validateHandleSyntax validates correct syntax and rejects invalid or reserved handles', () => {
+      expect(() => validateHandleSyntax('worker')).not.toThrow();
+      expect(() => validateHandleSyntax('sub_agent-1')).not.toThrow();
+
+      expect(() => validateHandleSyntax('')).toThrow(/Invalid handle/);
+      expect(() => validateHandleSyntax('-bad')).toThrow(/Invalid handle/);
+      expect(() => validateHandleSyntax('BadCase')).toThrow(/Invalid handle/);
+      expect(() => validateHandleSyntax('worker@bad')).toThrow(/Invalid handle/);
+
+      expect(() => validateHandleSyntax('human')).toThrow(/reserved word/);
+      expect(() => validateHandleSyntax('all')).toThrow(/reserved word/);
+      expect(() => validateHandleSyntax('crew')).toThrow(/reserved word/);
+    });
+
+    it('resolveRoleMember resolves single role and passes composerRows / queuesInputMidTurn', () => {
+      const bundle = loadConfig();
+      bundle.runtimes['pi'].composer_rows = 2;
+      bundle.runtimes['pi'].queues_input_mid_turn = true;
+
+      const member = resolveRoleMember(
+        {
+          roleName: 'planner',
+          handle: 'lead_planner',
+          conventionsContent: 'custom convention',
+        },
+        bundle
+      );
+
+      expect(member.handle).toBe('lead_planner');
+      expect(member.role).toBe('Planner');
+      expect(member.runtime).toBe('pi');
+      expect(member.composerRows).toBe(2);
+      expect(member.queuesInputMidTurn).toBe(true);
+      expect(member.conventionsContent).toBe('custom convention');
+    });
+
+    it('loadConfig loads composer_rows and queues_input_mid_turn from runtimes.toml', () => {
+      const cwdConfigDir = path.join(TEST_DIR, '.crew', 'config');
+      fs.mkdirSync(cwdConfigDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(cwdConfigDir, 'runtimes.toml'),
+        '[custom_rt]\ncommand = "bash"\ncomposer_rows = 4\nqueues_input_mid_turn = true\n'
+      );
+
+      const bundle = loadConfig({ cwd: TEST_DIR });
+      expect(bundle.runtimes['custom_rt']).toBeDefined();
+      expect(bundle.runtimes['custom_rt'].composer_rows).toBe(4);
+      expect(bundle.runtimes['custom_rt'].queues_input_mid_turn).toBe(true);
     });
   });
 });

@@ -66,6 +66,26 @@ export interface InboxReadEvent extends BaseEvent {
   up_to: number;
 }
 
+export interface MemberStatusEvent extends BaseEvent {
+  type: 'member_status';
+  handle: string;
+  state: string;
+  msg?: string;
+  source: 'rex_event' | 'poll';
+}
+
+export interface MissionStateEvent extends BaseEvent {
+  type: 'mission_state';
+  state: string;
+}
+
+export interface MemberLeftEvent extends BaseEvent {
+  type: 'member_left';
+  handle: string;
+  block_id?: string;
+  reason?: string;
+}
+
 export type CrewEvent = BaseEvent;
 
 export function appendEvent(

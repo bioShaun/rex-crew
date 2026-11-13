@@ -31,6 +31,7 @@ export interface CrewConfig {
 export interface RuntimeConfig {
   command: string;
   composer_rows?: number;
+  queues_input_mid_turn?: boolean;
   [key: string]: any;
 }
 
@@ -44,6 +45,8 @@ export interface ResolvedMember {
   args: string[];
   promptContent: string;
   conventionsContent: string;
+  composerRows?: number;
+  queuesInputMidTurn?: boolean;
 }
 
 export interface ResolvedCrew {
@@ -220,6 +223,64 @@ export function loadConfig(options?: {
   return bundle;
 }
 
+export const RESERVED_HANDLES = ['human', 'all', 'crew'] as const;
+
+export function validateHandleSyntax(handle: string): void {
+  if (!handle || !/^[a-z0-9][a-z0-9_-]*$/.test(handle)) {
+    throw new Error(`Invalid handle "${handle}": must match ^[a-z0-9][a-z0-9_-]*$`);
+  }
+  if ((RESERVED_HANDLES as readonly string[]).includes(handle)) {
+    throw new Error(`Handle "${handle}" is a reserved word (reserved: ${RESERVED_HANDLES.join(', ')})`);
+  }
+}
+
+export interface ResolveSingleRoleOptions {
+  roleName: string;
+  handle?: string;
+  runtime?: string;
+  args?: string[];
+  conventionsContent?: string;
+}
+
+export function resolveRoleMember(
+  options: ResolveSingleRoleOptions,
+  bundle?: ConfigBundle
+): ResolvedMember {
+  const cfg = bundle || loadConfig();
+  const role = cfg.roles.get(options.roleName);
+  if (!role) {
+    throw new Error(`Role "${options.roleName}" not found for slot "${options.handle || options.roleName}"`);
+  }
+
+  const handle = options.handle || role.handle;
+  validateHandleSyntax(handle);
+
+  const runtimeName = options.runtime || role.runtime;
+  const runtime = cfg.runtimes[runtimeName];
+  if (!runtime) {
+    throw new Error(`Runtime "${runtimeName}" not found for slot "${handle}"`);
+  }
+
+  const command = runtime.command;
+  if (!Bun.which(command)) {
+    throw new Error(`Runtime command "${command}" for runtime "${runtimeName}" not found in PATH`);
+  }
+
+  const args = options.args !== undefined ? options.args : (role.args || []);
+
+  return {
+    handle,
+    role: role.name,
+    runtime: runtimeName,
+    command,
+    args,
+    promptContent: role.promptContent || '',
+    conventionsContent: options.conventionsContent || '',
+    composerRows: runtime.composer_rows,
+    queuesInputMidTurn: runtime.queues_input_mid_turn,
+  };
+}
+
 export function validateCrew(
   crewName: string,
   bundle?: ConfigBundle
@@ -237,59 +298,26 @@ export function validateCrew(
 
   const handles = new Set<string>();
   const members: ResolvedMember[] = [];
-  const reservedWords = ['human', 'all', 'crew'];
 
   for (const slot of crew.slot) {
-    // 5. role 可解析
-    const role = cfg.roles.get(slot.role);
-    if (!role) {
-      throw new Error(`Role "${slot.role}" not found for slot "${slot.handle || slot.role}"`);
-    }
-
-    // Determine handle (slot overrides role)
-    const handle = slot.handle || role.handle;
+    const member = resolveRoleMember(
+      {
+        roleName: slot.role,
+        handle: slot.handle,
+        runtime: slot.runtime,
+        args: slot.args,
+        conventionsContent: crew.conventionsContent || '',
+      },
+      cfg
+    );
 
     // 2. handle 唯一
-    if (handles.has(handle)) {
-      throw new Error(`Duplicate handle "${handle}" in crew "${crewName}"`);
-    }
-    handles.add(handle);
-
-    // 3. handle 合法
-    if (!/^[a-z0-9][a-z0-9_-]*$/.test(handle)) {
-      throw new Error(`Invalid handle "${handle}": must match ^[a-z0-9][a-z0-9_-]*$`);
+    if (handles.has(member.handle)) {
+      throw new Error(`Duplicate handle "${member.handle}" in crew "${crewName}"`);
     }
 
-    // 4. handle 不用保留字
-    if (reservedWords.includes(handle)) {
-      throw new Error(`Handle "${handle}" is a reserved word (reserved: ${reservedWords.join(', ')})`);
-    }
-
-    // Determine runtime (slot overrides role)
-    const runtimeName = slot.runtime || role.runtime;
-    const runtime = cfg.runtimes[runtimeName];
-    // 6. runtime 可解析
-    if (!runtime) {
-      throw new Error(`Runtime "${runtimeName}" not found for slot "${handle}"`);
-    }
-
-    // 7. runtime 命令在 PATH 中
-    const command = runtime.command;
-    if (!Bun.which(command)) {
-      throw new Error(`Runtime command "${command}" for runtime "${runtimeName}" not found in PATH`);
-    }
-
-    const args = slot.args !== undefined ? slot.args : (role.args || []);
-
-    members.push({
-      handle,
-      role: role.name,
-      runtime: runtimeName,
-      command,
-      args,
-      promptContent: role.promptContent || '',
-      conventionsContent: crew.conventionsContent || '',
-    });
+    handles.add(member.handle);
+    members.push(member);
   }
 
   return {

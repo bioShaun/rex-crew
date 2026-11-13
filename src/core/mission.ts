@@ -1,8 +1,72 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { loadConfig, validateCrew, type ResolvedCrew, type ResolvedMember } from './config.js';
-import { appendEvent, readEvents } from './events.js';
+import {
+  loadConfig,
+  validateCrew,
+  resolveRoleMember,
+  type ResolvedCrew,
+  type ResolvedMember,
+} from './config.js';
+import {
+  appendEvent,
+  readEvents,
+  type CrewEvent,
+  type MessageEvent,
+  type QuestionEvent,
+  type AnswerEvent,
+} from './events.js';
 import type { RexAdapter } from '../rex/adapter.js';
+
+export class CrewCliError extends Error {
+  constructor(
+    message: string,
+    public readonly exitCode: number = 1
+  ) {
+    super(message);
+    this.name = 'CrewCliError';
+  }
+}
+
+export function buildMemberBriefContent(params: {
+  member: Pick<ResolvedMember, 'handle' | 'role' | 'runtime' | 'promptContent'>;
+  crewName: string;
+  conventionsContent: string;
+  rosterSummary: string;
+  goal: string;
+  task?: string;
+}): string {
+  const parts = [
+    `# Role: ${params.member.role} (@${params.member.handle})`,
+    params.member.promptContent.trim(),
+    '',
+    `# Conventions: ${params.crewName}`,
+    params.conventionsContent.trim(),
+    '',
+    '# Roster',
+    params.rosterSummary,
+    '',
+    '# Goal',
+    params.goal.trim(),
+    '',
+  ];
+
+  if (params.task?.trim()) {
+    parts.push('# Task', params.task.trim(), '');
+  }
+
+  parts.push(
+    '# Protocol',
+    '1. 看到 `[crew] ... run: crew msg read` 就运行 `crew msg read`。',
+    '2. 只有通过 `crew msg post` 发出的消息才会被人和其他成员在控制台看到；直接输出在终端里的文本人和其他成员看不到，因此回复人或向队友发消息时必须调用 `crew msg post`（向队友可用 `--to <handle>`，回复人用广播 `crew msg post "..."` 或 `--to human`）。',
+    '3. 完成一项任务或别人在等的交接时，用 `crew msg post` 发一条结果：做了什么、关键验证、还需要谁做什么，然后结束本轮。',
+    '4. 在等队友且没有独立工作时，直接结束本轮；daemon 会在有新消息时唤醒你。',
+    '5. 只发有内容的消息；"收到""待命"这类回执由 `msg read` 的确认替代。',
+    '6. 要人做决定用 `crew ask`；不要冒充其他成员。',
+    ''
+  );
+
+  return parts.join('\n');
+}
 
 export interface MissionContext {
   id: string;
@@ -123,34 +187,18 @@ export function createMissionDir(options: {
   );
 
   // Write members/<handle>/brief.md for each member
-  const rosterSummary = resolvedCrew.members
-    .map((m) => `- @${m.handle} (${m.role}, ${m.runtime})`)
-    .join('\n');
+  const rosterSummary = formatRosterSummary(resolvedCrew.members);
 
   for (const m of resolvedCrew.members) {
     const memberBriefDir = path.join(membersDir, m.handle);
     fs.mkdirSync(memberBriefDir, { recursive: true });
-    const briefContent = [
-      `# Role: ${m.role} (@${m.handle})`,
-      m.promptContent.trim(),
-      '',
-      `# Conventions: ${resolvedCrew.name}`,
-      resolvedCrew.conventionsContent.trim(),
-      '',
-      '# Roster',
+    const briefContent = buildMemberBriefContent({
+      member: m,
+      crewName: resolvedCrew.name,
+      conventionsContent: resolvedCrew.conventionsContent || '',
       rosterSummary,
-      '',
-      '# Goal',
-      options.goal.trim(),
-      '',
-      '# Protocol',
-      '1. 看到 `[crew] ... run: crew msg read` 就运行 `crew msg read`。',
-      '2. 完成一项任务或别人在等的交接时，用 `crew msg post` 发一条结果：做了什么、关键验证、还需要谁做什么，然后结束本轮。',
-      '3. 在等队友且没有独立工作时，直接结束本轮；daemon 会在有新消息时唤醒你。',
-      '4. 只发有内容的消息；"收到""待命"这类回执由 `msg read` 的确认替代。',
-      '5. 要人做决定用 `crew ask`；不要冒充其他成员。',
-      '',
-    ].join('\n');
+      goal: options.goal,
+    });
 
     fs.writeFileSync(path.join(memberBriefDir, 'brief.md'), briefContent);
   }
@@ -287,13 +335,7 @@ export async function startMission(
   // 5. 对每个 slot 执行 rex run -s <session> --label <handle> --focus=false -c <cwd> -- env CREW_...=... <command> <args...>
   const rosterMembers: any[] = [];
   for (const m of resolvedCrew.members) {
-    const env: Record<string, string> = {
-      CREW_HOME: crewHome,
-      CREW_MISSION: id,
-      CREW_HANDLE: m.handle,
-    };
-    if (process.env.TCUNI_API_KEY) env.TCUNI_API_KEY = process.env.TCUNI_API_KEY;
-    if (process.env.PATH) env.PATH = process.env.PATH;
+    const env = buildMemberBlockEnv(crewHome, id, m.handle);
 
     const blockRes = await rex.runBlock(sessionLabel, {
       label: m.handle,
@@ -324,7 +366,7 @@ export async function startMission(
   }
 
   // 更新 roster.json
-  fs.writeFileSync(context.rosterPath, JSON.stringify({ members: rosterMembers }, null, 2));
+  writeRosterAtomic(context.rosterPath, { members: rosterMembers });
 
   // 更新 mission.json 中的 rex_session_id
   const missionJson = JSON.parse(fs.readFileSync(context.missionJsonPath, 'utf-8'));
@@ -407,6 +449,13 @@ export async function listMissions(options?: {
   return result;
 }
 
+export interface MemberStatusSummary {
+  state: string;
+  msg?: string;
+  ts: string;
+  seq: number;
+}
+
 export interface MissionDetail {
   id: string;
   title: string;
@@ -418,6 +467,8 @@ export interface MissionDetail {
   roster: any[];
   recentEvents: any[];
   warnings?: MissionWarning[];
+  missionState?: string;
+  memberStatuses: Record<string, MemberStatusSummary>;
 }
 
 export async function showMission(
@@ -447,6 +498,22 @@ export async function showMission(
 
   const warnings = extractMissionWarnings(events);
 
+  let missionState: string | undefined;
+  const memberStatuses: Record<string, MemberStatusSummary> = {};
+
+  for (const ev of events) {
+    if (ev.type === 'mission_state') {
+      missionState = ev.state;
+    } else if (ev.type === 'member_status' && ev.handle) {
+      memberStatuses[ev.handle] = {
+        state: ev.state,
+        msg: ev.msg,
+        ts: ev.ts,
+        seq: ev.seq,
+      };
+    }
+  }
+
   return {
     id: ctx.id,
     title: ctx.title,
@@ -458,6 +525,8 @@ export async function showMission(
     roster: rosterData.members || [],
     recentEvents: events.slice(-10),
     warnings,
+    missionState,
+    memberStatuses,
   };
 }
 
@@ -563,5 +632,414 @@ export function extractMissionWarnings(events: any[]): MissionWarning[] {
   }
 
   return warnings;
+}
+
+export interface FeedFilterOptions {
+  types?: string[];
+  from?: string;
+  since?: number;
+}
+
+export function filterFeedEvents(events: CrewEvent[], options?: FeedFilterOptions): CrewEvent[] {
+  let list = events;
+  if (options?.types && options.types.length > 0) {
+    const typeSet = new Set(options.types);
+    list = list.filter((ev) => typeSet.has(ev.type));
+  }
+  if (options?.from) {
+    list = list.filter(
+      (ev) => (ev as any).from === options.from || (ev as any).handle === options.from
+    );
+  }
+  if (typeof options?.since === 'number') {
+    list = list.filter((ev) => ev.seq >= options.since!);
+  }
+  return list;
+}
+
+export function formatFeedEventLine(ev: CrewEvent): string {
+  switch (ev.type) {
+    case 'message': {
+      const msg = ev as MessageEvent;
+      const toStr = !msg.to || msg.to.length === 0 ? '全员' : msg.to.map((t) => `@${t}`).join(', ');
+      return `@${msg.from} → ${toStr}: ${msg.body}`;
+    }
+    case 'question': {
+      const q = ev as QuestionEvent;
+      const choices = q.choices?.length ? ` [${q.choices.join(' / ')}]` : '';
+      return `❓ @${q.from} (#${q.qid || q.seq}): ${q.body}${choices}`;
+    }
+    case 'answer': {
+      const a = ev as AnswerEvent;
+      return `✔ human 回答 #${a.qid}: ${a.choice}${a.note ? ` (${a.note})` : ''}`;
+    }
+    case 'member_status': {
+      const s = ev as any;
+      return `[status] @${s.handle}: ${s.state}${s.msg ? ` - ${s.msg}` : ''}`;
+    }
+    case 'mission_state': {
+      const s = ev as any;
+      return `[mission_state] ${s.state}`;
+    }
+    case 'member_joined': {
+      const j = ev as any;
+      return `[joined] @${j.handle} (${j.role}, ${j.runtime})`;
+    }
+    case 'member_left': {
+      const l = ev as any;
+      return `[left] @${l.handle}${l.reason ? ` (${l.reason})` : ''}`;
+    }
+    case 'delivery': {
+      const d = ev as any;
+      return `[delivery] @${d.handle}: ${d.state}${d.reason ? ` (${d.reason})` : ''}`;
+    }
+    case 'inbox_read': {
+      const r = ev as any;
+      return `[inbox_read] @${r.from} up to #${r.up_to}`;
+    }
+    case 'mission_started': {
+      return `[mission_started] ${ev.title || ''}`;
+    }
+    default:
+      return `[${ev.type}] ${JSON.stringify(ev)}`;
+  }
+}
+
+export interface FollowFeedOptions extends FeedFilterOptions {
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+  onEvent: (ev: CrewEvent) => void;
+}
+
+function formatRosterSummary(members: Array<{ handle: string; role: string; runtime: string }>): string {
+  return members.map((m) => `- @${m.handle} (${m.role}, ${m.runtime})`).join('\n');
+}
+
+function buildMemberBlockEnv(crewHome: string, missionId: string, handle: string): Record<string, string> {
+  const env: Record<string, string> = {
+    CREW_HOME: crewHome,
+    CREW_MISSION: missionId,
+    CREW_HANDLE: handle,
+  };
+  if (process.env.TCUNI_API_KEY) env.TCUNI_API_KEY = process.env.TCUNI_API_KEY;
+  if (process.env.PATH) env.PATH = process.env.PATH;
+  return env;
+}
+
+function assertHumanOperator(callerHandle: string | undefined, action: 'add' | 'remove'): void {
+  const caller = callerHandle !== undefined ? callerHandle : process.env.CREW_HANDLE;
+  if (caller && caller !== 'human') {
+    throw new CrewCliError(
+      `Permission denied: only human can ${action} roles ${action === 'add' ? 'to' : 'from'} mission. Crew members should ask human via crew ask.`,
+      1
+    );
+  }
+}
+
+function writeRosterAtomic(rosterPath: string, rosterData: any): void {
+  const tmpRoster = `${rosterPath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpRoster, JSON.stringify(rosterData, null, 2));
+  fs.renameSync(tmpRoster, rosterPath);
+}
+
+export async function followMissionFeed(
+  eventsPath: string,
+  options: FollowFeedOptions
+): Promise<void> {
+  let lastSeq = 0;
+
+  const emitNew = () => {
+    let allEvents: CrewEvent[];
+    try {
+      allEvents = readEvents(eventsPath);
+    } catch {
+      return;
+    }
+    const newEvents = lastSeq === 0 ? allEvents : allEvents.filter((ev) => ev.seq > lastSeq);
+    if (newEvents.length === 0) return;
+    lastSeq = allEvents.at(-1)?.seq ?? lastSeq;
+    const filtered = filterFeedEvents(newEvents, options);
+    for (const ev of filtered) {
+      options.onEvent(ev);
+    }
+  };
+
+  emitNew();
+
+  if (options.signal?.aborted) return;
+
+  return new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let watcher: fs.FSWatcher | null = null;
+    const eventsBase = path.basename(eventsPath);
+
+    const cleanup = () => {
+      if (timer) clearInterval(timer);
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {}
+      }
+      resolve();
+    };
+
+    if (options.signal) {
+      options.signal.addEventListener('abort', cleanup, { once: true });
+    }
+
+    const checkNew = () => {
+      if (options.signal?.aborted) {
+        cleanup();
+        return;
+      }
+      emitNew();
+    };
+
+    try {
+      const dir = path.dirname(eventsPath);
+      watcher = fs.watch(dir, (_eventType, filename) => {
+        if (filename && filename !== eventsBase) return;
+        checkNew();
+      });
+    } catch {}
+
+    timer = setInterval(checkNew, options.pollIntervalMs ?? 300);
+  });
+}
+
+export interface AddRoleOptions {
+  missionId: string;
+  role: string;
+  handle?: string;
+  runtime?: string;
+  args?: string[];
+  task?: string;
+  callerHandle?: string; // 默认读 process.env.CREW_HANDLE
+  crewHome?: string;
+  cwd?: string;
+}
+
+export interface AddRoleResult {
+  missionId: string;
+  member: {
+    handle: string;
+    role: string;
+    runtime: string;
+    command: string;
+    args: string[];
+    block_id: string;
+    window_id: string;
+    joined_seq: number;
+  };
+}
+
+export async function addRoleToMission(
+  options: AddRoleOptions,
+  rex: RexAdapter
+): Promise<AddRoleResult> {
+  assertHumanOperator(options.callerHandle, 'add');
+
+  const ctx = findMission({
+    missionId: options.missionId,
+    crewHome: options.crewHome,
+    cwd: options.cwd,
+  });
+
+  const missionData = JSON.parse(fs.readFileSync(ctx.missionJsonPath, 'utf-8'));
+  const rosterData = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+  const events = readEvents(ctx.eventsPath);
+
+  // 解析并校验 role / handle
+  const config = loadConfig({ cwd: ctx.cwd });
+  let resolved: ResolvedMember;
+  try {
+    resolved = resolveRoleMember(
+      {
+        roleName: options.role,
+        handle: options.handle,
+        runtime: options.runtime,
+        args: options.args,
+        conventionsContent: missionData.crew?.conventionsContent || '',
+      },
+      config
+    );
+  } catch (err: any) {
+    throw new CrewCliError(err.message, 2);
+  }
+
+  // Handle 不可复用校验（检查 roster.members 全量含 left: true + events 中历史 member_joined）
+  const existingRosterMember = (rosterData.members || []).find(
+    (m: any) => m.handle === resolved.handle
+  );
+  const existingJoinedEvent = events.find(
+    (e) => e.type === 'member_joined' && e.handle === resolved.handle
+  );
+  if (existingRosterMember || existingJoinedEvent) {
+    throw new CrewCliError(
+      `Handle "${resolved.handle}" has already been used in this mission and cannot be reused.`,
+      1
+    );
+  }
+
+  // 生成 brief.md
+  const activeMembers = (rosterData.members || []).filter((m: any) => !m.left);
+  const rosterSummary = formatRosterSummary([...activeMembers, resolved]);
+
+  let goal = '';
+  try {
+    goal = fs.readFileSync(ctx.goalPath, 'utf-8');
+  } catch {}
+
+  const briefContent = buildMemberBriefContent({
+    member: resolved,
+    crewName: missionData.crew?.name || 'crew',
+    conventionsContent: missionData.crew?.conventionsContent || '',
+    rosterSummary,
+    goal,
+    task: options.task,
+  });
+
+  const memberDir = path.join(ctx.membersDir, resolved.handle);
+  const dirExisted = fs.existsSync(memberDir);
+  fs.mkdirSync(memberDir, { recursive: true });
+  const briefPath = path.join(memberDir, 'brief.md');
+  fs.writeFileSync(briefPath, briefContent);
+
+  // 启动 Rex block
+  const sessionLabel = `crew-${ctx.id}`;
+  const crewHome = options.crewHome || process.env.CREW_HOME || path.dirname(path.dirname(ctx.missionDir));
+  let runResult;
+  try {
+    runResult = await rex.runBlock(sessionLabel, {
+      label: resolved.handle,
+      focus: false,
+      cwd: ctx.cwd,
+      env: buildMemberBlockEnv(crewHome, ctx.id, resolved.handle),
+      command: [resolved.command, ...resolved.args],
+    });
+  } catch (err: any) {
+    try {
+      if (!dirExisted) {
+        fs.rmSync(memberDir, { recursive: true, force: true });
+      } else {
+        fs.unlinkSync(briefPath);
+      }
+    } catch {}
+    if (err?.exitCode === 3 || err?.code === 3) {
+      throw new CrewCliError(err.message || 'Rex server unreachable', 3);
+    }
+    throw err;
+  }
+
+  // 追加 member_joined 事件
+  const joinedEv = appendEvent(ctx.eventsPath, {
+    type: 'member_joined',
+    handle: resolved.handle,
+    role: resolved.role,
+    runtime: resolved.runtime,
+    command: resolved.command,
+    args: resolved.args,
+    block_id: runResult.blockId,
+    window_id: runResult.windowId || '',
+  });
+
+  // 原子写 roster.json
+  const newMemberRecord = {
+    handle: resolved.handle,
+    role: resolved.role,
+    runtime: resolved.runtime,
+    command: resolved.command,
+    args: resolved.args,
+    block_id: runResult.blockId,
+    window_id: runResult.windowId || '',
+    joined_seq: joinedEv.seq,
+    composer_rows: resolved.composerRows,
+    queues_input_mid_turn: resolved.queuesInputMidTurn,
+  };
+  rosterData.members = rosterData.members || [];
+  rosterData.members.push(newMemberRecord);
+  writeRosterAtomic(ctx.rosterPath, rosterData);
+
+  return {
+    missionId: ctx.id,
+    member: {
+      handle: resolved.handle,
+      role: resolved.role,
+      runtime: resolved.runtime,
+      command: resolved.command,
+      args: resolved.args,
+      block_id: runResult.blockId,
+      window_id: runResult.windowId || '',
+      joined_seq: joinedEv.seq,
+    },
+  };
+}
+
+export interface RemoveRoleOptions {
+  missionId: string;
+  handle: string;
+  callerHandle?: string; // 默认读 process.env.CREW_HANDLE
+  crewHome?: string;
+  cwd?: string;
+}
+
+export interface RemoveRoleResult {
+  missionId: string;
+  handle: string;
+  block_id: string;
+  left_seq: number;
+}
+
+export async function removeRoleFromMission(
+  options: RemoveRoleOptions,
+  rex: RexAdapter
+): Promise<RemoveRoleResult> {
+  assertHumanOperator(options.callerHandle, 'remove');
+
+  const ctx = findMission({
+    missionId: options.missionId,
+    crewHome: options.crewHome,
+    cwd: options.cwd,
+  });
+
+  const rosterData = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+  const member = (rosterData.members || []).find((m: any) => m.handle === options.handle);
+  if (!member) {
+    throw new CrewCliError(`Member "${options.handle}" not found in mission`, 2);
+  }
+  if (member.left) {
+    throw new CrewCliError(`Member "${options.handle}" has already left the mission`, 1);
+  }
+
+  const sessionLabel = `crew-${ctx.id}`;
+  if (member.block_id) {
+    try {
+      await rex.killBlock(sessionLabel, member.block_id);
+    } catch (err: any) {
+      if (err?.exitCode === 3 || err?.code === 3) {
+        throw new CrewCliError(err.message || 'Rex server unreachable', 3);
+      }
+      // 非 exitCode 3 忽略继续
+    }
+  }
+
+  const leftEv = appendEvent(ctx.eventsPath, {
+    type: 'member_left',
+    handle: member.handle,
+    block_id: member.block_id || '',
+    reason: 'removed',
+  });
+
+  member.left = true;
+  member.left_seq = leftEv.seq;
+  member.left_at = leftEv.ts;
+  writeRosterAtomic(ctx.rosterPath, rosterData);
+
+  return {
+    missionId: ctx.id,
+    handle: member.handle,
+    block_id: member.block_id || '',
+    left_seq: leftEv.seq,
+  };
 }
 
