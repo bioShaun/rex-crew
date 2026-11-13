@@ -1,12 +1,22 @@
-import { describe, test, expect, beforeEach } from 'bun:test';
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { FakeRexAdapter } from '../src/rex/fake.js';
-import { CliRexAdapter } from '../src/rex/cli.js';
+import {
+  CliRexAdapter,
+  formatFocusClientArgs,
+  formatKillBlockArgs,
+  parseClientsJson,
+} from '../src/rex/cli.js';
 
 describe('FakeRexAdapter (M2 Rex Adapter Layer)', () => {
   let fake: FakeRexAdapter;
+  const originalEnv = { ...process.env };
 
   beforeEach(() => {
     fake = new FakeRexAdapter();
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
   });
 
   test('newSession creates session, window and block with proper ids', async () => {
@@ -112,9 +122,178 @@ describe('FakeRexAdapter (M2 Rex Adapter Layer)', () => {
     const after = await fake.listSessions();
     expect(after.some((s) => s.label === 'crew-test-kill')).toBe(false);
   });
+
+  test('focus 优先选择 block owner 对应的 app client 触发 performClientAction', async () => {
+    const res = await fake.newSession('crew-jump-test', {
+      window: 'planner',
+      command: ['pi'],
+    });
+    fake.setBlockOwner(res.blockId, 'client:app-owner');
+    fake.setClients([
+      { clientId: 'client:app-other', kind: 'app', attachedSessionId: res.sessionId },
+      { clientId: 'client:app-owner', kind: 'app', attachedSessionId: res.sessionId },
+    ]);
+
+    await fake.focus('crew-jump-test', res.blockId);
+
+    const selectCalls = fake.calls.filter(
+      (c) => c.method === 'performClientAction' && c.args.action === 'session.select'
+    );
+    expect(selectCalls.length).toBe(1);
+    expect(selectCalls[0].args.clientId).toBe('client:app-owner');
+    expect(selectCalls[0].args.params).toEqual({
+      session_id: res.sessionId,
+      window_id: res.windowId,
+    });
+  });
+
+  test('focus 若无 block owner 则选择 attachedSessionId 匹配的 app client', async () => {
+    const res = await fake.newSession('crew-jump-test-2', {
+      window: 'executor',
+      command: ['pi'],
+    });
+    fake.setClients([
+      { clientId: 'client:cli-1', kind: 'cli', attachedSessionId: res.sessionId },
+      { clientId: 'client:app-matched', kind: 'app', attachedSessionId: res.sessionId },
+    ]);
+
+    await fake.focus('crew-jump-test-2', res.blockId);
+
+    const selectCalls = fake.calls.filter(
+      (c) => c.method === 'performClientAction' && c.args.action === 'session.select'
+    );
+    expect(selectCalls.length).toBe(1);
+    expect(selectCalls[0].args.clientId).toBe('client:app-matched');
+  });
+
+  test('focus 在无 app client 时静默兼容不报错并写入 lastFocusOutcome', async () => {
+    const res = await fake.newSession('crew-jump-test-3', {
+      window: 'executor',
+      command: ['pi'],
+    });
+    fake.setClients([{ clientId: 'client:cli-only', kind: 'cli', attachedSessionId: res.sessionId }]);
+
+    await expect(fake.focus('crew-jump-test-3', res.blockId)).resolves.toBeUndefined();
+    const selectCalls = fake.calls.filter((c) => c.method === 'performClientAction');
+    expect(selectCalls.length).toBe(0);
+    expect(fake.lastFocusOutcome).toEqual({
+      sessionFocused: true,
+      clientSelected: false,
+      reason: 'no_app_client',
+    });
+  });
+
+  test('focus 优先级: REX_CLIENT_ID > consoleBlockOwner > targetBlockOwner', async () => {
+    const res = await fake.newSession('crew-jump-test-prio', {
+      window: 'console',
+      command: ['bash'],
+    });
+    const plannerRes = await fake.runBlock('crew-jump-test-prio', {
+      label: 'planner',
+      command: ['pi'],
+    });
+
+    fake.setBlockOwner(res.blockId, 'client:mac-console');
+    fake.setBlockOwner(plannerRes.blockId, 'client:mac-planner');
+
+    fake.setClients([
+      { clientId: 'client:env-client', kind: 'app', attachedSessionId: res.sessionId },
+      { clientId: 'client:mac-console', kind: 'app', attachedSessionId: res.sessionId },
+      { clientId: 'client:mac-planner', kind: 'app', attachedSessionId: res.sessionId },
+    ]);
+
+    // 1. consoleBlockOwner 优先于 targetBlockOwner
+    await fake.focus('crew-jump-test-prio', plannerRes.blockId);
+    expect(fake.lastFocusOutcome?.selectedClientId).toBe('client:mac-console');
+
+    // 2. REX_CLIENT_ID 优先级最高
+    process.env.REX_CLIENT_ID = 'client:env-client';
+    await fake.focus('crew-jump-test-prio', plannerRes.blockId);
+    expect(fake.lastFocusOutcome?.selectedClientId).toBe('client:env-client');
+  });
+
+  test('killBlock 移除 block 并同步更新 window blockIds', async () => {
+    const res = await fake.newSession('crew-kill-block', {
+      window: 'main',
+      command: ['bash'],
+    });
+    const block2 = await fake.runBlock('crew-kill-block', {
+      label: 'worker',
+      command: ['pi'],
+    });
+
+    let blocks = await fake.listBlocks('crew-kill-block');
+    expect(blocks.length).toBe(2);
+
+    await fake.killBlock('crew-kill-block', block2.blockId);
+
+    blocks = await fake.listBlocks('crew-kill-block');
+    expect(blocks.length).toBe(1);
+    expect(blocks[0].blockId).toBe(res.blockId);
+    expect(fake.calls.some((c) => c.method === 'killBlock' && c.args.blockId === block2.blockId)).toBe(true);
+  });
 });
 
 describe('CliRexAdapter command construction and validation', () => {
+  test('formatFocusClientArgs 构造正确的 session.select 参数', () => {
+    expect(
+      formatFocusClientArgs('client:app-1', 'session.select', {
+        session_id: 'session:1',
+        window_id: 'window:1',
+      })
+    ).toEqual([
+      '-C',
+      'client:app-1',
+      'do',
+      'session.select',
+      'session_id=session:1',
+      'window_id=window:1',
+    ]);
+  });
+
+  test('formatKillBlockArgs 构造正确的 block close 参数', () => {
+    expect(formatKillBlockArgs('crew-1', 'block:123')).toEqual([
+      'block',
+      'close',
+      '-s',
+      'crew-1',
+      'block:123',
+    ]);
+  });
+
+  test('parseClientsJson 兼容解析真实 rex client ls --json 载荷', () => {
+    const rawPayload = JSON.stringify([
+      {
+        client_id: 'client:app-mac',
+        info: { kind: 'app', client_name: 'Work MacBook' },
+        session_ids: ['session:1', 'session:2'],
+      },
+      {
+        id: 'client:cli-tool',
+        kind: 'cli',
+        attached_session_id: 'session:1',
+      },
+    ]);
+
+    const clients = parseClientsJson(rawPayload);
+    expect(clients.length).toBe(2);
+    expect(clients[0]).toEqual({
+      clientId: 'client:app-mac',
+      kind: 'app',
+      clientName: 'Work MacBook',
+      attachedSessionId: 'session:1',
+      attachedSessionIds: ['session:1', 'session:2'],
+    });
+    expect(clients[1]).toEqual({
+      clientId: 'client:cli-tool',
+      kind: 'cli',
+      attachedSessionId: 'session:1',
+      attachedSessionIds: ['session:1'],
+    });
+
+    expect(parseClientsJson('not a json')).toEqual([]);
+  });
+
   test('CliRexAdapter formats command arguments correctly', () => {
     const cli = new CliRexAdapter();
     const cmd = cli.formatRunArgs('crew-test', {

@@ -1,15 +1,69 @@
 import { spawn, spawnSync } from 'node:child_process';
-import type {
-  RexAdapter,
-  NewSessionResult,
-  RunBlockResult,
-  BlockInfo,
-  SessionInspectResult,
-  RexSubscription,
+import {
+  resolveFocusSelection,
+  type RexAdapter,
+  type NewSessionResult,
+  type RunBlockResult,
+  type BlockInfo,
+  type RexClientInfo,
+  type SessionInspectResult,
+  type RexSubscription,
+  type FocusOutcome,
 } from './adapter.js';
+
+export function formatKillBlockArgs(session: string, blockId: string): string[] {
+  return ['block', 'close', '-s', session, blockId];
+}
+
+export function parseClientsJson(raw: string): RexClientInfo[] {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const rawList = Array.isArray(parsed) ? parsed : parsed?.clients || [];
+  return rawList.map((c: any) => {
+    const rawIds = c.session_ids ?? c.attached_session_ids ?? c.attachedSessionIds;
+    const attachedSessionIds: string[] = Array.isArray(rawIds)
+      ? rawIds
+      : (c.attached_session_id || c.attachedSessionId)
+        ? [c.attached_session_id || c.attachedSessionId]
+        : [];
+    const attachedSessionId =
+      c.attached_session_id || c.attachedSessionId || attachedSessionIds[0];
+    const kind = c.info?.kind || c.kind || '';
+    const clientId = c.client_id || c.id || c.clientId || '';
+    const clientName = c.info?.client_name || c.info?.name || c.name;
+    return {
+      clientId,
+      kind,
+      attachedSessionId,
+      attachedSessionIds,
+      ...(clientName ? { clientName } : {}),
+    };
+  });
+}
+
+export function formatFocusClientArgs(
+  clientId: string,
+  action: string,
+  params?: Record<string, string>
+): string[] {
+  const paramArgs = Object.entries(params || {}).map(([k, v]) => `${k}=${v}`);
+  return ['-C', clientId, 'do', action, ...paramArgs];
+}
+
+function extractOwner(raw: any): string | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'object') return raw.client_id || raw.id || raw.clientId;
+  return undefined;
+}
 
 export class CliRexAdapter implements RexAdapter {
   private rexBin: string;
+  public lastFocusOutcome?: FocusOutcome;
 
   constructor(rexBin = 'rex') {
     this.rexBin = rexBin;
@@ -148,6 +202,7 @@ export class CliRexAdapter implements RexAdapter {
             label: b.label || '',
             windowId: w.window_id,
             flavor: b.flavor,
+            owner: extractOwner(b.owner),
           });
         }
       }
@@ -215,6 +270,55 @@ export class CliRexAdapter implements RexAdapter {
     if (target) {
       args.push(target);
     }
+    this.run(args);
+
+    if (!target) {
+      this.lastFocusOutcome = { sessionFocused: true, clientSelected: false };
+      return;
+    }
+
+    let inspect: SessionInspectResult;
+    try {
+      inspect = await this.inspectSession(session);
+    } catch {
+      this.lastFocusOutcome = { sessionFocused: true, clientSelected: false, reason: 'inspect_failed' };
+      return;
+    }
+
+    let clients: RexClientInfo[] = [];
+    try {
+      clients = await this.listClients();
+    } catch {
+      this.lastFocusOutcome = { sessionFocused: true, clientSelected: false, reason: 'list_clients_failed' };
+      return;
+    }
+
+    const selection = resolveFocusSelection(inspect, clients, target);
+    this.lastFocusOutcome = selection.outcome;
+
+    if (selection.client && selection.windowId) {
+      await this.performClientAction(selection.client.clientId, 'session.select', {
+        session_id: selection.sessionId || session,
+        window_id: selection.windowId,
+      });
+    }
+  }
+
+  async listClients(): Promise<RexClientInfo[]> {
+    const out = this.run(['client', 'ls', '--json']);
+    return parseClientsJson(out);
+  }
+
+  async killBlock(session: string, blockId: string): Promise<void> {
+    this.run(formatKillBlockArgs(session, blockId));
+  }
+
+  async performClientAction(
+    clientId: string,
+    action: string,
+    params?: Record<string, string>
+  ): Promise<void> {
+    const args = formatFocusClientArgs(clientId, action, params);
     this.run(args);
   }
 

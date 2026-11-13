@@ -1,10 +1,13 @@
-import type {
-  RexAdapter,
-  NewSessionResult,
-  RunBlockResult,
-  BlockInfo,
-  SessionInspectResult,
-  RexSubscription,
+import {
+  resolveFocusSelection,
+  type RexAdapter,
+  type NewSessionResult,
+  type RunBlockResult,
+  type BlockInfo,
+  type RexClientInfo,
+  type SessionInspectResult,
+  type RexSubscription,
+  type FocusOutcome,
 } from './adapter.js';
 
 export interface FakeCallRecord {
@@ -18,6 +21,7 @@ interface FakeBlock {
   windowId: string;
   captureText?: string;
   programStatus?: any;
+  owner?: string;
 }
 
 interface FakeWindow {
@@ -36,8 +40,24 @@ interface FakeSession {
 export class FakeRexAdapter implements RexAdapter {
   public calls: FakeCallRecord[] = [];
   public sessions: Map<string, FakeSession> = new Map();
+  public clients: RexClientInfo[] = [];
+  public lastFocusOutcome?: FocusOutcome;
   private idCounter = 1;
   private eventListeners: Map<string, Set<(event: any) => void>> = new Map();
+
+  setClients(clients: RexClientInfo[]): void {
+    this.clients = clients;
+  }
+
+  setBlockOwner(blockId: string, owner: string): void {
+    for (const session of this.sessions.values()) {
+      const b = session.blocks.get(blockId);
+      if (b) {
+        b.owner = owner;
+        return;
+      }
+    }
+  }
 
   private generateId(prefix: string): string {
     const hex = (this.idCounter++).toString(16).padStart(8, '0');
@@ -159,6 +179,7 @@ export class FakeRexAdapter implements RexAdapter {
           blockId: b.blockId,
           label: b.label,
           windowId: b.windowId,
+          owner: b.owner,
         };
       }),
     }));
@@ -204,6 +225,50 @@ export class FakeRexAdapter implements RexAdapter {
 
   async focus(sessionName: string, target?: string): Promise<void> {
     this.calls.push({ method: 'focus', args: { session: sessionName, target } });
+    if (!target) {
+      this.lastFocusOutcome = { sessionFocused: true, clientSelected: false };
+      return;
+    }
+
+    const session = this.findSession(sessionName);
+    if (!session) {
+      this.lastFocusOutcome = { sessionFocused: false, clientSelected: false, reason: 'session_not_found' };
+      return;
+    }
+
+    const inspect = await this.inspectSession(sessionName);
+    const selection = resolveFocusSelection(inspect, this.clients, target);
+    this.lastFocusOutcome = selection.outcome;
+
+    if (selection.client && selection.windowId) {
+      await this.performClientAction(selection.client.clientId, 'session.select', {
+        session_id: selection.sessionId,
+        window_id: selection.windowId,
+      });
+    }
+  }
+
+  async killBlock(sessionName: string, blockId: string): Promise<void> {
+    this.calls.push({ method: 'killBlock', args: { session: sessionName, blockId } });
+    const session = this.findSession(sessionName);
+    if (!session) return;
+    session.blocks.delete(blockId);
+    for (const win of session.windows.values()) {
+      win.blockIds = win.blockIds.filter((id) => id !== blockId);
+    }
+  }
+
+  async listClients(): Promise<RexClientInfo[]> {
+    this.calls.push({ method: 'listClients', args: {} });
+    return [...this.clients];
+  }
+
+  async performClientAction(
+    clientId: string,
+    action: string,
+    params?: Record<string, string>
+  ): Promise<void> {
+    this.calls.push({ method: 'performClientAction', args: { clientId, action, params } });
   }
 
   async killSession(sessionName: string): Promise<void> {
@@ -277,6 +342,14 @@ export class FakeRexAdapter implements RexAdapter {
         set.delete(onEvent);
       },
     };
+  }
+
+  emitEvent(event: any): void {
+    for (const set of this.eventListeners.values()) {
+      for (const listener of Array.from(set)) {
+        listener(event);
+      }
+    }
   }
 
   emitSessionEvent(sessionName: string, event: any): void {
