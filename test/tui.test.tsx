@@ -1,16 +1,53 @@
-import { describe, it, expect, mock } from 'bun:test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { describe, it, expect, mock, afterEach } from 'bun:test';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import React from 'react';
-import { render } from 'ink-testing-library';
-import { FeedLine, Feed } from '../src/tui/Feed.js';
-import { RoleCard, RolesList } from '../src/tui/RoleCard.js';
-import { Composer } from '../src/tui/Composer.js';
+import { Box } from 'ink';
+import { render, cleanup } from 'ink-testing-library';
+import { FeedLine } from '../src/tui/Feed.js';
+import { RoleCard, RolesList, estimateRoleCardHeight, hitTestRoleCard } from '../src/tui/RoleCard.js';
+import { MentionPopup } from '../src/tui/MentionPopup.js';
 import { App } from '../src/tui/App.js';
+import { MissionApp } from '../src/tui/runner.js';
+import { formatOsc52, writeOsc52 } from '../src/tui/clipboard.js';
+import { parseSgrMouse, createMouseStdinWrapper, type TuiMouseEvent } from '../src/tui/mouse.js';
+import { FakeRexAdapter } from '../src/rex/fake.js';
+import { appendEvent } from '../src/core/events.js';
 import type { FeedItem, Member } from '../src/tui/types.js';
+import type { MissionContext } from '../src/core/mission.js';
 
 // Helper to wait for ink event processing
 const tick = (ms: number = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const testMembers: Member[] = [
+    {
+      handle: 'planner',
+      role: '规划任务',
+      runtime: 'pi',
+      block: 'block-001',
+      state: 'idle',
+      msg: 'ready',
+      unread: 0,
+      delivery: 'idle',
+    },
+    {
+      handle: 'executor',
+      role: '工单实施',
+      runtime: 'devin',
+      block: 'block-002',
+      state: 'working',
+      msg: 'Thinking',
+      unread: 0,
+      delivery: 'idle',
+    },
+  ];
   describe('1. 消息定址显示 (FeedLine)', () => {
     it('广播消息显示: 格式包含发送者与 "→ 全员"', () => {
       const item: FeedItem = {
@@ -223,29 +260,6 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
   });
 
   describe('5. 键盘快捷键与焦点切换 (App Keyboard & Focus)', () => {
-    const testMembers: Member[] = [
-      {
-        handle: 'planner',
-        role: '规划任务',
-        runtime: 'pi',
-        block: 'block-001',
-        state: 'idle',
-        msg: 'ready',
-        unread: 0,
-        delivery: 'idle',
-      },
-      {
-        handle: 'executor',
-        role: '工单实施',
-        runtime: 'devin',
-        block: 'block-002',
-        state: 'working',
-        msg: 'Thinking',
-        unread: 0,
-        delivery: 'idle',
-      },
-    ];
-
     it('Tab / Shift+Tab 在 composer -> roles -> feed 之间循环切换焦点', async () => {
       const { stdin, lastFrame } = render(
         <App
@@ -371,6 +385,746 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
 
       expect(onJump).toHaveBeenCalled();
       expect(onJump.mock.calls[0][0].handle).toBe('executor');
+    });
+  });
+
+  describe('6. MentionPopup 与 @ 角色选择菜单', () => {
+    it('MentionPopup 独立组件渲染正确高亮当前选中项', () => {
+      const { lastFrame } = render(
+        <Box width={60} height={10} position="relative">
+          <MentionPopup members={testMembers} selectedIndex={0} width={40} />
+        </Box>
+      );
+      const frame = lastFrame() || '';
+      expect(frame).toContain('▸ @planner');
+      expect(frame).toContain('@executor');
+    });
+
+    it('Composer 中输入 @ 触发下拉，↓/↑ 切换选中，Enter 补全选中项', async () => {
+      const onSend = mock((_to: string[], _body: string) => {});
+      const { stdin, lastFrame } = render(
+        <App
+          title="测试任务"
+          initialMembers={testMembers}
+          initialFeed={[]}
+          onSend={onSend}
+        />
+      );
+
+      // 输入 @ 触发下拉
+      stdin.write('@');
+      await tick();
+      let frame = lastFrame() || '';
+      expect(frame).toContain('@planner');
+      expect(frame).toContain('@executor');
+
+      // 按下箭头选择 executor
+      stdin.write('\u001b[B');
+      await tick();
+
+      // 按 Enter 补全
+      stdin.write('\r');
+      await tick();
+      frame = lastFrame() || '';
+      expect(frame).toContain('@executor ');
+      expect(onSend).not.toHaveBeenCalled(); // 补全时不直接提交
+    });
+
+    it('Composer 中输入 @ 后按 Esc 关闭弹窗，随后按 Enter 正常提交', async () => {
+      const onSend = mock((_to: string[], _body: string) => {});
+      const { stdin, lastFrame } = render(
+        <App
+          title="测试任务"
+          initialMembers={testMembers}
+          initialFeed={[]}
+          onSend={onSend}
+        />
+      );
+
+      stdin.write('@');
+      await tick();
+      expect(lastFrame() || '').toContain('▸ @planner');
+
+      // 按 Esc (27 / \x1b)
+      stdin.write('\x1b');
+      await tick(40);
+
+      // 再按回车提交
+      stdin.write('\r');
+      await tick();
+
+      expect(onSend).toHaveBeenCalled();
+      expect(onSend.mock.calls[0][1]).toBe('@');
+    });
+  });
+
+  describe('7. SGR 鼠标协议与 createMouseStdinWrapper', () => {
+    function setupMouseWrapper(flushDelayMs = 20) {
+      const source = new PassThrough();
+      const wrapper = createMouseStdinWrapper(source, flushDelayMs);
+      const mouseEvents: TuiMouseEvent[] = [];
+      const received: string[] = [];
+      wrapper.mouseEmitter.on('mouse', (ev: TuiMouseEvent) => mouseEvents.push(ev));
+      wrapper.stdin.on('data', (d) => received.push(d.toString()));
+      return { source, wrapper, mouseEvents, received };
+    }
+
+    it('parseSgrMouse 正确解析点击、释放、滚轮与修饰键', () => {
+      // 左键按下
+      const evPress = parseSgrMouse('\x1b[<0;15;25M');
+      expect(evPress).toEqual({
+        action: 'press',
+        button: 'left',
+        x: 14,
+        y: 24,
+        shift: false,
+        meta: false,
+        ctrl: false,
+      });
+
+      // 左键释放
+      const evRel = parseSgrMouse('\x1b[<0;15;25m');
+      expect(evRel?.action).toBe('release');
+      expect(evRel?.button).toBe('left');
+
+      // 滚轮向上
+      const evWheelUp = parseSgrMouse('\x1b[<64;10;5M');
+      expect(evWheelUp?.action).toBe('wheel_up');
+      expect(evWheelUp?.button).toBe('none');
+
+      // 滚轮向下
+      const evWheelDown = parseSgrMouse('\x1b[<65;10;5M');
+      expect(evWheelDown?.action).toBe('wheel_down');
+
+      // 带 Shift 修饰键 (b & 4)
+      const evShift = parseSgrMouse('\x1b[<4;10;5M');
+      expect(evShift?.shift).toBe(true);
+
+      // 非法格式返回 null
+      expect(parseSgrMouse('not-a-mouse-seq')).toBeNull();
+    });
+
+    it('createMouseStdinWrapper 过滤 SGR 鼠标事件并透传普通按键', async () => {
+      const { source, wrapper, mouseEvents, received } = setupMouseWrapper(20);
+      try {
+        // 写入鼠标序列与普通按键
+        source.write('hello');
+        source.write('\x1b[<0;20;10M');
+        source.write(' world');
+
+        await tick(40);
+
+        expect(mouseEvents.length).toBe(1);
+        expect(mouseEvents[0].x).toBe(19);
+        expect(mouseEvents[0].y).toBe(9);
+        expect(received.join('')).toBe('hello world');
+      } finally {
+        wrapper.cleanup();
+      }
+    });
+
+    it('createMouseStdinWrapper 支持分片接收 SGR 序列并在 Esc 超时后透传独立 Esc', async () => {
+      const { source, wrapper, mouseEvents, received } = setupMouseWrapper(20);
+      try {
+        // 分片写入 SGR 序列
+        source.write('\x1b[<0;5');
+        await tick(10);
+        source.write(';8M');
+        await tick(30);
+
+        expect(mouseEvents.length).toBe(1);
+        expect(mouseEvents[0].x).toBe(4);
+        expect(mouseEvents[0].y).toBe(7);
+
+        // 独立按下 Esc 键，超过 20ms 后透传给 stdin
+        source.write('\x1b');
+        await tick(40);
+        expect(received).toContain('\x1b');
+      } finally {
+        wrapper.cleanup();
+      }
+    });
+
+    it('createMouseStdinWrapper 透传 bracketed paste，不做鼠标解析', async () => {
+      const { source, wrapper, mouseEvents, received } = setupMouseWrapper(20);
+      try {
+        // 粘贴内容中包含类似鼠标序列的文本
+        const pasteData = '\x1b[200~hello \x1b[<0;1;1M paste\x1b[201~';
+        source.write(pasteData);
+        await tick(30);
+
+        expect(mouseEvents.length).toBe(0);
+        expect(received.join('')).toBe(pasteData);
+      } finally {
+        wrapper.cleanup();
+      }
+    });
+
+    it('estimateRoleCardHeight 与 hitTestRoleCard 确定性高度与命中计算', () => {
+      const m1: Member = {
+        handle: 'planner',
+        role: '规划',
+        runtime: 'pi',
+        state: 'idle',
+        unread: 0,
+        delivery: 'idle',
+      };
+      const m2: Member = {
+        handle: 'executor',
+        role: '实施',
+        runtime: 'devin',
+        state: 'working',
+        unread: 0,
+        delivery: 'idle',
+        last: '刚刚',
+      };
+
+      expect(estimateRoleCardHeight(m1)).toBe(6);
+      expect(estimateRoleCardHeight(m2)).toBe(7);
+
+      const members = [m1, m2];
+      // 0..5 属于 m1
+      expect(hitTestRoleCard(0, members)).toBe(0);
+      expect(hitTestRoleCard(5, members)).toBe(0);
+      // 6..12 属于 m2
+      expect(hitTestRoleCard(6, members)).toBe(1);
+      expect(hitTestRoleCard(12, members)).toBe(1);
+      // 超出范围
+      expect(hitTestRoleCard(13, members)).toBe(-1);
+      expect(hitTestRoleCard(-1, members)).toBe(-1);
+    });
+  });
+
+  describe('8. 鼠标与双击跳转交互 (Mouse Interaction & Jump)', () => {
+    it('鼠标点击切换 Feed / Composer / Roles 焦点', async () => {
+      const mouseEmitter = new EventEmitter();
+      const { lastFrame } = render(
+        <App
+          title="测试任务"
+          initialMembers={testMembers}
+          initialFeed={[]}
+          mouseEmitter={mouseEmitter}
+        />
+      );
+
+      expect(lastFrame() || '').toContain('焦点:composer');
+
+      // 点击左侧 Feed 区 (x = 10, y = 5)
+      mouseEmitter.emit('mouse', { action: 'press', button: 'left', x: 10, y: 5 });
+      await tick();
+      expect(lastFrame() || '').toContain('焦点:feed');
+
+      // 点击左侧 Composer 区 (x = 10, y = 20)
+      mouseEmitter.emit('mouse', { action: 'press', button: 'left', x: 10, y: 20 });
+      await tick();
+      expect(lastFrame() || '').toContain('焦点:composer');
+
+      // 点击右侧 Roles 区 (x = 70, y = 4)
+      mouseEmitter.emit('mouse', { action: 'press', button: 'left', x: 70, y: 4 });
+      await tick();
+      expect(lastFrame() || '').toContain('焦点:roles');
+    });
+
+    it('400ms 内双击同一 RoleCard 触发 onJump', async () => {
+      const onJump = mock((_m: Member) => {});
+      const mouseEmitter = new EventEmitter();
+      let fakeNow = 10000;
+
+      render(
+        <App
+          title="测试任务"
+          initialMembers={testMembers}
+          initialFeed={[]}
+          mouseEmitter={mouseEmitter}
+          onJump={onJump}
+          now={() => fakeNow}
+        />
+      );
+
+      // 第 1 次点击 Roles 区卡片 0 (relY = 4 - 3 = 1 -> planner)
+      mouseEmitter.emit('mouse', { action: 'press', button: 'left', x: 70, y: 4 });
+      await tick();
+      expect(onJump).not.toHaveBeenCalled();
+
+      // 200ms 后第 2 次点击同一张卡片（双击）
+      fakeNow += 200;
+      mouseEmitter.emit('mouse', { action: 'press', button: 'left', x: 70, y: 4 });
+      await tick();
+
+      expect(onJump).toHaveBeenCalled();
+      expect(onJump.mock.calls[0][0].handle).toBe('planner');
+    });
+
+    it('onJump 返回错误消息或抛出异常时展示 toast 失败提示', async () => {
+      const onJumpFail = mock((_m: Member) => {
+        return Promise.reject(new Error('Rex client unreachable'));
+      });
+      const mouseEmitter = new EventEmitter();
+      let fakeNow = 20000;
+
+      const { lastFrame } = render(
+        <App
+          title="测试任务"
+          initialMembers={testMembers}
+          initialFeed={[]}
+          mouseEmitter={mouseEmitter}
+          onJump={onJumpFail}
+          now={() => fakeNow}
+        />
+      );
+
+      // 双击触发 jump
+      mouseEmitter.emit('mouse', { action: 'press', button: 'left', x: 70, y: 4 });
+      await tick();
+      fakeNow += 150;
+      mouseEmitter.emit('mouse', { action: 'press', button: 'left', x: 70, y: 4 });
+      await tick(50);
+
+      const frame = lastFrame() || '';
+      expect(frame).toContain('跳转失败: Rex client unreachable');
+    });
+  });
+
+  describe('9. OSC 52 与剪贴板工具 (formatOsc52 & writeOsc52)', () => {
+    it('formatOsc52("hello") 输出精确序列 \\x1b]52;c;aGVsbG8=\\x07', () => {
+      expect(formatOsc52('hello')).toBe('\x1b]52;c;aGVsbG8=\x07');
+    });
+
+    it('formatOsc52 支持中文 UTF-8 编码', () => {
+      const b64 = Buffer.from('你好世界', 'utf-8').toString('base64');
+      expect(formatOsc52('你好世界')).toBe(`\x1b]52;c;${b64}\x07`);
+    });
+
+    it('writeOsc52 输出到自定义 writeFn', () => {
+      let output = '';
+      writeOsc52('test text', (s) => {
+        output += s;
+      });
+      expect(output).toBe('\x1b]52;c;dGVzdCB0ZXh0\x07');
+    });
+  });
+
+  describe('10. UI-1: Feed 选中高亮、消息复制与纯文本放大视图', () => {
+    const sampleFeed: FeedItem[] = [
+      {
+        id: 1,
+        ts: new Date('2026-11-13T10:00:00Z'),
+        kind: 'message',
+        from: 'planner',
+        to: [],
+        body: '消息 1：第一步完成',
+      },
+      {
+        id: 2,
+        ts: new Date('2026-11-13T10:01:00Z'),
+        kind: 'message',
+        from: 'executor',
+        to: ['planner'],
+        body: '消息 2：收到指令开始执行',
+      },
+      {
+        id: 3,
+        ts: new Date('2026-11-13T10:02:00Z'),
+        kind: 'question',
+        from: 'reviewer',
+        to: [],
+        body: '消息 3：是否确认合并？',
+        choices: ['确认', '拒绝'],
+      },
+    ];
+
+    async function focusFeed(stdin: { write: (data: string) => void }) {
+      stdin.write('\t');
+      await tick();
+      stdin.write('\t');
+      await tick();
+    }
+
+    it('focus === "feed" 时按 ↑/↓ 移动选中项并触发 ▸ 高亮', async () => {
+      const { lastFrame, stdin } = render(
+        <App
+          title="测试 Feed 选择"
+          initialMembers={testMembers}
+          initialFeed={sampleFeed}
+        />
+      );
+
+      await focusFeed(stdin);
+      expect(lastFrame() || '').toContain('焦点:feed');
+
+      // 默认选中最后一条（消息 3，question）
+      let frame = lastFrame() || '';
+      expect(frame).toContain('▸');
+      expect(frame).toContain('是否确认合并？');
+
+      // 按 ↑ 移动到消息 2
+      stdin.write('\u001b[A'); // Up
+      await tick();
+      frame = lastFrame() || '';
+      expect(frame).toContain('▸');
+      expect(frame).toContain('消息 2：收到指令开始执行');
+
+      // 按 ↑ 移动到消息 1
+      stdin.write('\u001b[A'); // Up
+      await tick();
+      frame = lastFrame() || '';
+      expect(frame).toContain('▸');
+      expect(frame).toContain('消息 1：第一步完成');
+
+      // 按 ↓ 移动回消息 2
+      stdin.write('\u001b[B'); // Down
+      await tick();
+      frame = lastFrame() || '';
+      expect(frame).toContain('▸');
+      expect(frame).toContain('消息 2：收到指令开始执行');
+    });
+
+    it('focus === "feed" 时按 y 复制选中消息正文并展示 toast', async () => {
+      const onCopy = mock((_t: string) => {});
+      const { lastFrame, stdin } = render(
+        <App
+          title="测试消息复制"
+          initialMembers={testMembers}
+          initialFeed={sampleFeed}
+          onCopy={onCopy}
+        />
+      );
+
+      await focusFeed(stdin);
+
+      // 选中最后一条（消息 3）按 ↑ 选到消息 2
+      stdin.write('\u001b[A');
+      await tick();
+
+      // 按 y 复制
+      stdin.write('y');
+      await tick();
+
+      expect(onCopy).toHaveBeenCalledWith('消息 2：收到指令开始执行');
+      const frame = lastFrame() || '';
+      expect(frame).toContain('已复制选中消息');
+    });
+
+    it('PgUp / PgDn / End 滚动不破坏选中状态', async () => {
+      const { lastFrame, stdin } = render(
+        <App
+          title="测试滚动与选中"
+          initialMembers={testMembers}
+          initialFeed={sampleFeed}
+        />
+      );
+
+      await focusFeed(stdin);
+
+      // 选到第 1 条（消息 2）
+      stdin.write('\u001b[A');
+      await tick();
+      expect(lastFrame() || '').toContain('消息 2：收到指令开始执行');
+
+      // 按 PgUp
+      stdin.write('\u001b[5~');
+      await tick();
+      expect(lastFrame() || '').toContain('消息 2：收到指令开始执行');
+
+      // 按 End 设回最后一条
+      stdin.write('\u001b[F');
+      await tick();
+      expect(lastFrame() || '').toContain('是否确认合并？');
+    });
+
+    it('按 v / Enter 进入单条纯文本视图，按 y 复制全文，按 Esc 退出并触发鼠标追踪切换', async () => {
+      const onCopy = mock((_t: string) => {});
+      const onToggleMouse = mock((_enabled: boolean) => {});
+
+      const { lastFrame, stdin } = render(
+        <App
+          title="测试单条纯文本视图"
+          initialMembers={testMembers}
+          initialFeed={sampleFeed}
+          onCopy={onCopy}
+          onToggleMouse={onToggleMouse}
+        />
+      );
+
+      await focusFeed(stdin);
+
+      // 选到消息 2
+      stdin.write('\u001b[A');
+      await tick();
+
+      // 按 v 进入单条纯文本视图
+      stdin.write('v');
+      await tick();
+
+      expect(onToggleMouse).toHaveBeenCalledWith(false);
+
+      let frame = lastFrame() || '';
+      expect(frame).toContain('纯文本视图 [单条]');
+      expect(frame).toContain('消息 2：收到指令开始执行');
+      // 严禁渲染右侧 Roles 列表
+      expect(frame).not.toContain(' Roles');
+      // 严禁渲染竖线边框 │
+      expect(frame).not.toContain('│');
+
+      // 按 y 复制全文
+      stdin.write('y');
+      await tick();
+      expect(onCopy).toHaveBeenCalledWith('消息 2：收到指令开始执行');
+      expect(lastFrame() || '').toContain('已复制全文到剪贴板');
+
+      // 按 Esc 退出
+      stdin.write('\u001b');
+      await tick();
+
+      expect(onToggleMouse).toHaveBeenCalledWith(true);
+      expect(lastFrame() || '').toContain('Roles');
+    });
+
+    it('按 V 进入全量纯文本视图，支持 v/Tab 切换与 q 退出', async () => {
+      const onCopy = mock((_t: string) => {});
+      const onToggleMouse = mock((_enabled: boolean) => {});
+
+      const { lastFrame, stdin } = render(
+        <App
+          title="测试全量纯文本视图"
+          initialMembers={testMembers}
+          initialFeed={sampleFeed}
+          onCopy={onCopy}
+          onToggleMouse={onToggleMouse}
+        />
+      );
+
+      await focusFeed(stdin);
+
+      // 按 V 进入全量视图
+      stdin.write('V');
+      await tick();
+
+      expect(onToggleMouse).toHaveBeenCalledWith(false);
+
+      let frame = lastFrame() || '';
+      expect(frame).toContain('纯文本视图 [全量]');
+      expect(frame).toContain('消息 1：第一步完成');
+      expect(frame).toContain('消息 2：收到指令开始执行');
+      expect(frame).not.toContain(' Roles');
+      expect(frame).not.toContain('│');
+
+      // 按 y 复制全量文本
+      stdin.write('y');
+      await tick();
+      expect(onCopy).toHaveBeenCalledTimes(1);
+      const copiedAll = onCopy.mock.calls[0][0];
+      expect(copiedAll).toContain('@planner → 全员');
+      expect(copiedAll).toContain('消息 1：第一步完成');
+      expect(copiedAll).toContain('@executor → @planner');
+      expect(copiedAll).toContain('消息 2：收到指令开始执行');
+      expect(copiedAll).toContain('消息 3：是否确认合并？');
+      expect(copiedAll).toContain('[1] 确认   [2] 拒绝');
+      expect(lastFrame() || '').toContain('已复制全文到剪贴板');
+
+      // 按 v 切换到单条模式
+      stdin.write('v');
+      await tick();
+      expect(lastFrame() || '').toContain('纯文本视图 [单条]');
+
+      // 按 Tab 切换回全量模式
+      stdin.write('\t');
+      await tick();
+      expect(lastFrame() || '').toContain('纯文本视图 [全量]');
+
+      // 按 q 退出
+      stdin.write('q');
+      await tick();
+
+      expect(onToggleMouse).toHaveBeenCalledWith(true);
+      expect(lastFrame() || '').toContain('Roles');
+    });
+  });
+
+  async function withTempMissionFixture(
+    prefix: string,
+    opts: {
+      id: string;
+      title: string;
+      rexSessionId: string;
+      members: Array<{ handle: string; role: string; runtime: string; block_id: string }>;
+      initialEventsJsonl?: string;
+    },
+    fn: (ctx: MissionContext) => Promise<void>
+  ): Promise<void> {
+    const testDir = path.join(process.cwd(), '.tmp-test', `${prefix}-${Date.now()}`);
+    fs.mkdirSync(testDir, { recursive: true });
+    const missionJsonPath = path.join(testDir, 'mission.json');
+    const rosterPath = path.join(testDir, 'roster.json');
+    const eventsPath = path.join(testDir, 'events.ndjson');
+    fs.writeFileSync(
+      missionJsonPath,
+      JSON.stringify({ id: opts.id, title: opts.title, rex_session_id: opts.rexSessionId })
+    );
+    fs.writeFileSync(rosterPath, JSON.stringify({ members: opts.members }));
+    fs.writeFileSync(eventsPath, opts.initialEventsJsonl ?? '');
+
+    const ctx: MissionContext = {
+      id: opts.id,
+      missionDir: testDir,
+      missionJsonPath,
+      rosterPath,
+      eventsPath,
+      daemonLockPath: path.join(testDir, 'daemon.lock'),
+      title: opts.title,
+      goal: '测试目标',
+      cwd: testDir,
+    };
+
+    try {
+      await fn(ctx);
+    } finally {
+      cleanup();
+      fs.rmSync(testDir, { recursive: true, force: true });
+    }
+  }
+
+  describe('11. UI-2: RolesList 底部引导与无在线 app client 时 handleJump 提示', () => {
+    it('RolesList 底部提示文案根据 focus 状态切换', () => {
+      const { lastFrame: unfocusedFrame } = render(
+        <RolesList members={testMembers} selIndex={0} focus="composer" />
+      );
+      expect(unfocusedFrame() || '').toContain('Tab/点击切至此栏 · 双击跳 pane');
+
+      const { lastFrame: focusedFrame } = render(
+        <RolesList members={testMembers} selIndex={0} focus="roles" />
+      );
+      expect(focusedFrame() || '').toContain('↑↓ 选择 · Enter/双击 跳 pane');
+    });
+
+    it('无在线 app client 时 handleJump 返回错误信息并展示 toast 失败提示', async () => {
+      const fakeRex = new FakeRexAdapter();
+      const { blockId } = await fakeRex.newSession('sess-jump', { window: 'main' });
+
+      await withTempMissionFixture(
+        'tui-jump',
+        {
+          id: 'jump-m1',
+          title: '跳端测试',
+          rexSessionId: 'sess-jump',
+          members: [{ handle: 'planner', role: 'Planner', runtime: 'agent', block_id: blockId }],
+        },
+        async (ctx) => {
+          const { lastFrame, stdin, unmount } = render(
+            <MissionApp context={ctx} rex={fakeRex} />
+          );
+          try {
+            await tick(50);
+
+            // 切到 roles 并按 Enter
+            stdin.write('\t');
+            await tick();
+            expect(lastFrame() || '').toContain('焦点:roles');
+
+            stdin.write('\r');
+            await tick(50);
+
+            const frame = lastFrame() || '';
+            expect(frame).toContain('未检测到在线 Rex.app 客户端');
+            expect(frame).not.toContain('已跳到成员 @planner');
+          } finally {
+            unmount();
+          }
+        }
+      );
+    });
+  });
+
+  describe('12. S5 Bell 机制 (MissionState 迁移触发 onBell)', () => {
+    it('App 独立传入 missionState 迁移至 needs_you / failed / settled 时触发 onBell', async () => {
+      const onBell = mock(() => {});
+      const bellApp = (state: string) => (
+        <App
+          title="测试 Bell"
+          initialMembers={testMembers}
+          initialFeed={[]}
+          missionState={state}
+          onBell={onBell}
+        />
+      );
+      const { rerender } = render(bellApp('needs_you'));
+
+      // 初始挂载时不响铃
+      expect(onBell).not.toHaveBeenCalled();
+
+      // 迁移至 working 不响铃
+      rerender(bellApp('working'));
+      await tick();
+      expect(onBell).not.toHaveBeenCalled();
+
+      // 迁移至 failed 响铃 1 次
+      rerender(bellApp('failed'));
+      await tick();
+      expect(onBell).toHaveBeenCalledTimes(1);
+
+      // 迁移至 settled 响铃 2 次
+      rerender(bellApp('settled'));
+      await tick();
+      expect(onBell).toHaveBeenCalledTimes(2);
+    });
+
+    it('MissionApp 从事件历史加载时不响铃，新事件迁移至 needs_you 时触发 onBell', async () => {
+      const fakeRex = new FakeRexAdapter();
+      const onBell = mock(() => {});
+
+      await withTempMissionFixture(
+        'tui-bell',
+        {
+          id: 'bell-m1',
+          title: 'Bell测试',
+          rexSessionId: 'sess-bell',
+          members: [{ handle: 'planner', role: 'Planner', runtime: 'agent', block_id: 'blk-bell-1' }],
+          initialEventsJsonl:
+            JSON.stringify({ seq: 1, ts: new Date().toISOString(), type: 'mission_state', state: 'needs_you' }) + '\n',
+        },
+        async (ctx) => {
+          const { unmount } = render(
+            <MissionApp context={ctx} rex={fakeRex} onBell={onBell} />
+          );
+          try {
+            await tick(50);
+            expect(onBell).not.toHaveBeenCalled();
+
+            // 追加 working 状态事件（不响铃）
+            appendEvent(ctx.eventsPath, { type: 'mission_state', state: 'working' });
+            await tick(400);
+            expect(onBell).not.toHaveBeenCalled();
+
+            // 追加 needs_you 状态事件（新迁移，触发响铃）
+            appendEvent(ctx.eventsPath, { type: 'mission_state', state: 'needs_you' });
+            await tick(400);
+            expect(onBell).toHaveBeenCalledTimes(1);
+          } finally {
+            unmount();
+          }
+        }
+      );
+    });
+  });
+
+  describe('13. S2 成员状态 (left 成员渲染)', () => {
+    it('m.left === true 成员在 RoleCard 中渲染 (已离开) 且状态为 stopped', () => {
+      const leftMember: Member = {
+        handle: 'oldmember',
+        role: '前任专家',
+        runtime: 'pi',
+        state: 'stopped',
+        msg: 'left mission',
+        unread: 0,
+        delivery: 'idle',
+        left: true,
+      };
+
+      const { lastFrame } = render(<RoleCard m={leftMember} selected={false} />);
+      const frame = lastFrame() || '';
+      expect(frame).toContain('oldmember');
+      expect(frame).toContain('(已离开)');
+      expect(frame).toContain('stopped');
     });
   });
 });

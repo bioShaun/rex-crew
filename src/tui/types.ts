@@ -1,5 +1,13 @@
+import type { MissionState } from '../daemon/status.js';
+
 export type RunState = 'starting' | 'working' | 'done' | 'idle' | 'needs_you' | 'stopped' | 'unknown';
 export type Delivery = 'idle' | 'queued_busy' | 'confirming' | 'unsubmitted' | 'held_draft' | 'stuck';
+
+export const BELL_STATES: ReadonlySet<MissionState> = new Set([
+  'needs_you',
+  'failed',
+  'settled',
+]);
 
 export interface Member {
   handle: string;
@@ -11,6 +19,7 @@ export interface Member {
   unread: number;
   delivery: Delivery;
   last?: string;
+  left?: boolean;
 }
 
 export interface FeedItem {

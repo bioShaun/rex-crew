@@ -8,23 +8,55 @@ import { readEvents, appendEvent, type CrewEvent } from '../core/events.js';
 import { projectInbox } from '../core/inbox.js';
 import { App } from './App.js';
 import type { Member, FeedItem, RunState, Delivery } from './types.js';
+import {
+  createMouseStdinWrapper,
+  SGR_MOUSE_ENABLE,
+  SGR_MOUSE_DISABLE,
+  type MouseEmitter,
+} from './mouse.js';
+import { writeOsc52 } from './clipboard.js';
 
 export interface MissionAppProps {
   context: MissionContext;
   rex?: RexAdapter;
   onExit?: () => void;
+  mouseEmitter?: MouseEmitter;
+  onCopy?: (text: string) => void | Promise<void>;
+  onToggleMouse?: (enabled: boolean) => void;
+  onBell?: () => void;
+}
+
+function getFileSignature(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return 'ENOENT';
+    return `err:${Date.now()}`;
+  }
 }
 
 function readRosterFile(rosterPath: string): any[] {
   try {
     const r = JSON.parse(fs.readFileSync(rosterPath, 'utf-8'));
     return Array.isArray(r.members) ? r.members : [];
-  } catch {
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      console.error(`Failed to read roster at ${rosterPath}:`, err);
+    }
     return [];
   }
 }
 
-export function MissionApp({ context, rex, onExit }: MissionAppProps) {
+export function MissionApp({
+  context,
+  rex,
+  onExit,
+  mouseEmitter,
+  onCopy,
+  onToggleMouse,
+  onBell,
+}: MissionAppProps) {
   const adapter = useRef<RexAdapter>(rex || new CliRexAdapter()).current;
 
   // Read initial mission.json & roster.json
@@ -45,6 +77,21 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
   const questionMap = useRef<Map<number, FeedItem>>(new Map());
   const liveStatusRef = useRef<Map<string, { state?: RunState; msg?: string; runtime?: string }>>(new Map());
 
+  const initialEventsSig = useRef<string>(getFileSignature(context.eventsPath)).current;
+  const initialRoster = useRef<any[]>(readRosterFile(context.rosterPath)).current;
+  const initialRosterSig = useRef<string>(getFileSignature(context.rosterPath)).current;
+  const initialEvents = useRef<CrewEvent[]>(readEvents(context.eventsPath)).current;
+  const lastMissionStateRef = useRef<string | undefined>(
+    (() => {
+      for (let i = initialEvents.length - 1; i >= 0; i--) {
+        const e = initialEvents[i];
+        if (e.type === 'mission_state') return e.state;
+      }
+      return undefined;
+    })()
+  );
+  const [missionState, setMissionState] = useState<string | undefined>(lastMissionStateRef.current);
+
   // Function to convert raw events into feed items and update state
   const parseEventsToFeed = (events: CrewEvent[]): FeedItem[] => {
     const items: FeedItem[] = [];
@@ -54,7 +101,12 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
       if (e.seq <= lastProcessedSeq.current) continue;
       lastProcessedSeq.current = Math.max(lastProcessedSeq.current, e.seq);
 
-      if (e.type === 'message') {
+      if (e.type === 'mission_state') {
+        if (e.state !== lastMissionStateRef.current) {
+          lastMissionStateRef.current = e.state;
+          setMissionState(e.state);
+        }
+      } else if (e.type === 'message') {
         items.push({
           id: e.seq,
           ts: new Date(e.ts),
@@ -114,8 +166,12 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
     return items;
   };
 
-  const buildMembersSnapshot = (events: CrewEvent[], prevMembers: Member[] = []): Member[] => {
-    const rosterList = readRosterFile(context.rosterPath);
+  const buildMembersSnapshot = (
+    events: CrewEvent[],
+    prevMembers: Member[] = [],
+    rosterListInput?: any[]
+  ): Member[] => {
+    const rosterList = rosterListInput ?? readRosterFile(context.rosterPath);
     const prevByHandle = new Map(prevMembers.map((m) => [m.handle, m]));
 
     // Fallback: if roster.json has no members yet, build from member_joined events
@@ -132,78 +188,92 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
               joined_seq: e.seq,
             }));
 
+    const leftEventHandles = new Set<string>();
+    const latestDelivery = new Map<string, Delivery>();
+    const latestStatus = new Map<string, { state?: RunState; msg?: string }>();
+    for (const e of events) {
+      if (e.type === 'member_left' && e.handle) {
+        leftEventHandles.add(e.handle);
+      } else if (e.type === 'delivery' && e.handle) {
+        latestDelivery.set(e.handle, e.state as Delivery);
+      } else if (e.type === 'member_status' && e.handle) {
+        const cur = latestStatus.get(e.handle) || {};
+        if (e.state) cur.state = e.state as RunState;
+        if (e.msg !== undefined) cur.msg = e.msg;
+        latestStatus.set(e.handle, cur);
+      }
+    }
+
     return baseList.map((rm) => {
       const prev = prevByHandle.get(rm.handle);
       const blockId = rm.block_id || prev?.block || '';
-      const proj = projectInbox(events, rm.handle, rm.joined_seq || 0);
-      let currentDelivery: Delivery = prev?.delivery || 'idle';
-      let currentState: RunState = prev?.state || 'idle';
-      let currentMsg = prev?.msg || '';
+      const isLeft = rm.left === true || leftEventHandles.has(rm.handle);
+      const proj = isLeft ? null : projectInbox(events, rm.handle, rm.joined_seq || 0);
+      const st = latestStatus.get(rm.handle);
+      const currentState: RunState = st?.state || prev?.state || 'idle';
+      const currentMsg = st?.msg !== undefined ? st.msg : (prev?.msg || '');
+      const currentDelivery: Delivery = isLeft ? 'idle' : (latestDelivery.get(rm.handle) || prev?.delivery || 'idle');
 
-      for (const e of events) {
-        if (e.type === 'delivery' && e.handle === rm.handle) {
-          currentDelivery = e.state as Delivery;
-        } else if (e.type === 'member_status' && e.handle === rm.handle) {
-          if (e.state) currentState = e.state as RunState;
-          if (e.msg !== undefined) currentMsg = e.msg;
-        }
-      }
-
-      const live = blockId ? liveStatusRef.current.get(blockId) : undefined;
+      const live = !isLeft && blockId ? liveStatusRef.current.get(blockId) : undefined;
       return {
         handle: rm.handle,
         role: rm.role,
         runtime: live?.runtime || rm.runtime,
         block: blockId,
-        state: live?.state || currentState,
+        state: isLeft ? 'stopped' : (live?.state || currentState),
         msg: live?.msg !== undefined ? live.msg : currentMsg,
-        unread: proj.unread.length,
+        unread: proj ? proj.unread.length : 0,
         delivery: currentDelivery,
         joinedSeq: rm.joined_seq || 0,
+        left: isLeft || undefined,
       } as Member;
     });
   };
 
-  const initialEvents = useRef<CrewEvent[]>(readEvents(context.eventsPath)).current;
-  const [members, setMembers] = useState<Member[]>(() => buildMembersSnapshot(initialEvents));
+  const [members, setMembers] = useState<Member[]>(() =>
+    buildMembersSnapshot(initialEvents, [], initialRoster)
+  );
   const [feed, setFeed] = useState<FeedItem[]>(() => parseEventsToFeed(initialEvents));
 
   // Function to process events and update feed & members
-  const processNewEvents = (events: CrewEvent[]) => {
+  const processNewEvents = (events: CrewEvent[], rosterList?: any[]) => {
     const newItems = parseEventsToFeed(events);
 
     if (newItems.length > 0) {
       setFeed((prev) => [...prev, ...newItems]);
     }
 
-    setMembers((prevMembers) => buildMembersSnapshot(events, prevMembers));
+    setMembers((prevMembers) => buildMembersSnapshot(events, prevMembers, rosterList));
   };
 
   useEffect(() => {
-    // 1. Initial read
-    const latestEvents = readEvents(context.eventsPath);
-    processNewEvents(latestEvents);
+    let lastEventsSig = initialEventsSig;
+    let lastRosterSig = initialRosterSig;
+    let cachedEvents = initialEvents;
 
-    // 2. Poll/watch events file & roster changes
+    // 1. Poll/watch events file & roster changes (only re-read when signature changed)
     const interval = setInterval(() => {
-      const currentEvents = readEvents(context.eventsPath);
-      const rosterLen = readRosterFile(context.rosterPath).length;
+      const eventsSig = getFileSignature(context.eventsPath);
+      const rosterSig = getFileSignature(context.rosterPath);
+      if (eventsSig === lastEventsSig && rosterSig === lastRosterSig) {
+        return;
+      }
+      const eventsChanged = eventsSig !== lastEventsSig;
+      const rosterChanged = rosterSig !== lastRosterSig;
+      lastEventsSig = eventsSig;
+      lastRosterSig = rosterSig;
+
+      const currentEvents = eventsChanged ? readEvents(context.eventsPath) : cachedEvents;
+      cachedEvents = currentEvents;
+      const rosterList = readRosterFile(context.rosterPath);
       const latestSeq = currentEvents.length > 0 ? currentEvents[currentEvents.length - 1].seq : 0;
-      if (latestSeq > lastProcessedSeq.current || rosterLen > 0) {
-        if (latestSeq > lastProcessedSeq.current) {
-          processNewEvents(currentEvents);
-        } else {
-          setMembers((prev) => {
-            if (prev.length !== rosterLen) {
-              return buildMembersSnapshot(currentEvents, prev);
-            }
-            return prev;
-          });
-        }
+
+      if (latestSeq > lastProcessedSeq.current || rosterChanged) {
+        processNewEvents(currentEvents, rosterList);
       }
     }, 300);
 
-    // 3. Rex events subscription
+    // 2. Rex events subscription
     let subscription: RexSubscription | undefined;
     if (rexSessionId && typeof adapter.subscribeEvents === 'function') {
       try {
@@ -222,7 +292,7 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
             });
             setMembers((prev) =>
               prev.map((m) => {
-                if (m.block === blockId) {
+                if (m.block === blockId && !m.left) {
                   return {
                     ...m,
                     state: liveState || m.state,
@@ -247,7 +317,9 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
             ]);
           }
         });
-      } catch {}
+      } catch (err: unknown) {
+        console.error('Failed to subscribe Rex events:', err);
+      }
     }
 
     return () => {
@@ -256,7 +328,7 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
         subscription.unsubscribe();
       }
     };
-  }, [context.eventsPath, rexSessionId]);
+  }, [context.eventsPath, context.rosterPath, rexSessionId]);
 
   const handleSend = (to: string[], body: string) => {
     appendEvent(context.eventsPath, {
@@ -277,11 +349,18 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
     });
   };
 
-  const handleJump = async (m: Member) => {
-    if (!m?.block || !rexSessionId) return;
+  const handleJump = async (m: Member): Promise<string | void> => {
+    if (!m?.block || !rexSessionId) return '未找到对应 block 或 session';
     try {
       await adapter.focus(rexSessionId, m.block);
-    } catch {}
+      if (adapter.lastFocusOutcome && !adapter.lastFocusOutcome.clientSelected) {
+        return adapter.lastFocusOutcome.reason === 'no_app_client'
+          ? '未检测到在线 Rex.app 客户端（仅切换后台焦点）'
+          : '未匹配到当前会话的 Rex.app 客户端';
+      }
+    } catch (err: unknown) {
+      return err instanceof Error ? err.message : String(err);
+    }
   };
 
   return (
@@ -291,10 +370,15 @@ export function MissionApp({ context, rex, onExit }: MissionAppProps) {
       sessionId={rexSessionId}
       members={members}
       feed={feed}
+      missionState={missionState}
       onSend={handleSend}
       onAnswer={handleAnswer}
       onJump={handleJump}
       onQuit={onExit}
+      onCopy={onCopy}
+      onToggleMouse={onToggleMouse}
+      onBell={onBell}
+      mouseEmitter={mouseEmitter}
     />
   );
 }
@@ -314,40 +398,58 @@ export async function runTui(options?: RunTuiOptions): Promise<number> {
   });
 
   const rex = options?.rex || new CliRexAdapter();
+  const mouseWrapper = createMouseStdinWrapper(process.stdin);
 
-  // Enter alternate screen buffer
-  process.stdout.write('\x1b[?1049h\x1b[H');
+  // Enter alternate screen buffer & enable SGR mouse tracking
+  process.stdout.write(`\x1b[?1049h\x1b[H${SGR_MOUSE_ENABLE}`);
+
+  const toggleMouse = (enabled: boolean) => {
+    process.stdout.write(enabled ? SGR_MOUSE_ENABLE : SGR_MOUSE_DISABLE);
+  };
 
   return new Promise<number>((resolve) => {
     let resolved = false;
+    let inkApp: ReturnType<typeof render>;
+    let onSignal: () => void;
+
     const cleanup = (code: number = 0) => {
       if (resolved) return;
       resolved = true;
-      process.stdout.write('\x1b[?1049l');
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      process.stdout.write(`${SGR_MOUSE_DISABLE}\x1b[?1049l`);
+      mouseWrapper.cleanup();
       resolve(code);
     };
 
-    const inkApp = render(
+    onSignal = () => {
+      inkApp.unmount();
+      cleanup(0);
+    };
+
+    inkApp = render(
       <MissionApp
         context={ctx}
         rex={rex}
+        mouseEmitter={mouseWrapper.mouseEmitter}
+        onCopy={(t) => writeOsc52(t)}
+        onToggleMouse={toggleMouse}
+        onBell={() => {
+          if (typeof process !== 'undefined' && process.stdout?.write) {
+            process.stdout.write('\x07');
+          }
+        }}
         onExit={() => {
           inkApp.unmount();
           cleanup(0);
         }}
       />,
-      { exitOnCtrlC: false }
+      { stdin: mouseWrapper.stdin, exitOnCtrlC: false }
     );
 
     inkApp.waitUntilExit().then(() => cleanup(0));
 
-    process.on('SIGINT', () => {
-      inkApp.unmount();
-      cleanup(0);
-    });
-    process.on('SIGTERM', () => {
-      inkApp.unmount();
-      cleanup(0);
-    });
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
   });
 }
