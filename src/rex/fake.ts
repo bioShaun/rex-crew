@@ -1,4 +1,6 @@
 import {
+  inferPreferredFocusClientId,
+  performFocusClientSelection,
   resolveFocusSelection,
   type RexAdapter,
   type NewSessionResult,
@@ -237,14 +239,19 @@ export class FakeRexAdapter implements RexAdapter {
     }
 
     const inspect = await this.inspectSession(sessionName);
-    const selection = resolveFocusSelection(inspect, this.clients, target);
+    const preferredClientId = await inferPreferredFocusClientId(this);
+    const selection = resolveFocusSelection(inspect, this.clients, target, { preferredClientId });
     this.lastFocusOutcome = selection.outcome;
 
-    if (selection.client && selection.windowId) {
-      await this.performClientAction(selection.client.clientId, 'session.select', {
-        session_id: selection.sessionId,
-        window_id: selection.windowId,
-      });
+    const selectedClientId = await performFocusClientSelection(selection, (clientId, action, params) =>
+      this.performClientAction(clientId, action, params)
+    );
+    if (selectedClientId) {
+      this.lastFocusOutcome = {
+        sessionFocused: true,
+        clientSelected: true,
+        selectedClientId,
+      };
     }
   }
 

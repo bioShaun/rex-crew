@@ -59,7 +59,8 @@ Planner、Executor、Reviewer 等都是**角色（role）**，由用户自定义
 ```
 
 - **一个 mission 对应一个 Rex session**（方案 A）。在 Rex.app 里切窗口标签即可看各成员；结束时 `rex kill` 一次清干净。
-- **console 不承担投递**：关掉或崩溃都不影响协作，重开即可（Runner 的 app/runnerd 分离原则）。
+- **console 不承担投递**：在 console 按 Ctrl+C 只结束 console 这个 block，`crewd` 与成员 block 仍在同一个 Rex session 里继续运行、投递照旧（Runner 的 app/runnerd 分离原则）。要停止整个 mission 用 `crew mission stop <id>`（等于 `rex kill`）；重开 console 则在 mission 的 cwd 下（或设好 `CREW_HOME`）运行 `crew tui <id>`。
+- **`crewd` 单独占一个窗口**，是因为 Rex 目前没有隐藏/后台 block 的能力，而 daemon 又必须与 console 分开（合在一起会让退出 console 连带停掉投递）。该窗口只跑 daemon、默认不输出任何内容，空白不代表异常。
 - **daemon 每个 mission 一个**，用 `daemon.lock`（flock）保证单实例；崩溃后重启从日志重建全部状态。
 - 三个程序共用同一个二进制 `crew` 和同一个核心库（事件、收件箱、配置），事件 schema 只定义一处。
 - 所有对 Rex 的调用都经过 `src/rex/` 适配层（Rex 版本 0.0.x，API revision 9，接口可能变）。测试用 FakeRex 替换。
@@ -301,8 +302,9 @@ bun tui-proto.tsx --rex <session> # 实时：把某个 Rex session 的每个 blo
 ## 10. CLI 参考
 
 ```
+crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]
 crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [-q|--json]
-crew mission ls | show <id> [--json] | stop <id> | attach <id>    # attach = rex focus 到 console
+crew mission ls | show <id> [--json] | stop <id> | attach <id>    # attach = rex focus 到已有 block，不重建 console
 crew msg post | read | (同 §6)          # 在 mission 外使用需 --mission <id>；人默认以 human 身份发送
 crew ask | answer <qid> <n> [--note t]
 crew brief | roster
@@ -314,6 +316,10 @@ crew tui <mission>
 
 退出码沿用 Runner：`0` 成功；`1` 被拒绝或运行错误；`2` 用法或引用错误；`3` Rex server 不可达。
 
+裸 `crew` 是当前工作区的快速入口：若该工作区已有 active mission，则直接 focus 最新一个的 console，避免重复拉起（若 console 已退出，`attach` 和裸 `crew` 只会 focus 已存在的 block，不会重建 console，需要手动 `crew tui <id>`）；否则用默认 `pair` 立即创建 mission 并 focus 它的 console。未显式给出 goal 时，goal 写明“以 human 在 console 中发送的第一条任务消息为准”，因此人不需要先拼一串启动参数，直接在 console composer 里输入任务即可。带 `--crew`/`--title`/`--goal`/`--goal-file` 或 `--new` 时总是创建新 mission。
+
+focus Rex.app client 的选择顺序是：显式 `REX_CLIENT_ID`；根据 `REX_SESSION`/`REX_BLOCK` 的 owner 推断发起命令的终端所在 app client；目标 session 内当前/console/target block 的 owner；最后才是 attached app client 列表。`session.select` 会按候选顺序尝试，首选 client 拒绝 Remote Control 或不可用时自动试下一台，避免多设备同时在线时误选导致整个 focus 失败。
+
 `mission start` 的步骤：
 1. 校验 crew。
 2. 建目录，写 mission.json、goal.md、各成员的 brief.md。
@@ -321,6 +327,8 @@ crew tui <mission>
 4. `rex run -s <session> --label crewd --focus=false -- crew daemon <id>`。
 5. 对每个 slot 执行 `rex run -s <session> --label <handle> --focus=false -c <cwd> -- env CREW_...=... <command> <args...>`，把 block_id 写进 roster，追加 `member_joined`。
 6. daemon 在各成员第一次 `ready` 时投递首条 notice：`[crew] you are @<handle> in mission <id> - run: crew brief`。
+
+因此默认 `pair` mission 会看到 4 个 Rex window：`console`、`crewd`、`planner`、`executor`。`crewd` 窗口空白是正常现象：daemon 是常驻投递/状态汇总进程，不向终端输出日志；不要手动关闭它，否则消息自动投递会停止。
 
 ## 11. 技术栈与代码结构
 
@@ -396,6 +404,7 @@ test/          与 src 对应；用 bun test
 | F8 | Bun 1.4 原生内置 `Bun.TOML.parse` 支持 table 与 array of tables，无需第三方 npm 依赖 | 已核实（M1） |
 | F9 | `pi --model tcuni/gpt-6.1-terra` 在本机加载 extension 时已核实上报 Rex `program_status`（idle/working/done）；需通过 env 注入 `TCUNI_API_KEY`。devin 亦核实上报（idle/done，且回车需 SUBMIT_DELAY ≥ 300ms） | 已核实（M2 spike） |
 | F10 | `rex new` 与 `rex run` JSON 输出格式已核实，环境变量注入采用标准 `rex run ... -- env KEY=VAL ... <cmd>` | 已核实（M2 spike） |
+| F11 | console block 退出后（Ctrl+C），Rex session 是否保留、`crewd` 与成员 block 是否继续运行并照常投递 | **待核实**（真机冒烟，需要拉起 agent，按重活提交） |
 | Q1 | 默认 pair 的 **pi**（Rex 对 Pi 不支持 hook）是否上报 Rex `program_status`？ | **已解决**（见 F9） |
 | Q2 | `rex focus -s <session> <block>` 能否让正在看其他 session 的 Rex.app 切过来？可能需要 `-C <client>` | **待核实**（M4 人工，待 Rex.app 实测并截图） |
 | Q3 | Rex.app 中输入法的候选框是否跟随 `useCursor` 的位置 | **待核实**（M4 人工，待 Rex.app 实测并截图） |

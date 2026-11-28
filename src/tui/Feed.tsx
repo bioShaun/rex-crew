@@ -84,27 +84,29 @@ export function formatFeedAllPlainText(feed: FeedItem[]): string {
   return feed.map(formatFeedItemPlainText).join('\n\n');
 }
 
+function feedLineBarProps(f: FeedItem, selected?: boolean) {
+  const borderLeftColor = selected
+    ? 'cyan'
+    : f.kind === 'warning'
+      ? 'red'
+      : f.kind === 'system'
+        ? 'gray'
+        : f.from === 'human'
+          ? 'cyan'
+          : 'blue';
+  return {
+    borderStyle: (selected ? 'bold' : 'single') as 'bold' | 'single',
+    borderTop: false,
+    borderBottom: false,
+    borderRight: false,
+    borderLeftColor,
+    paddingLeft: 1,
+  };
+}
+
 export function FeedLine({ f, selected }: { f: FeedItem; selected?: boolean }) {
   const timeStr = hhmm(f.ts);
   const prefix = selected ? <Text color="cyan" bold>{'▸ '}</Text> : null;
-
-  if (f.kind === 'system') {
-    return (
-      <Text dimColor>
-        {prefix}
-        {`${timeStr} ${f.body}`}
-      </Text>
-    );
-  }
-
-  if (f.kind === 'warning') {
-    return (
-      <Text color="red">
-        {prefix}
-        {`${timeStr} ⚠ ${f.body}`}
-      </Text>
-    );
-  }
 
   const head = formatFeedHead(f);
   if (f.kind === 'question') {
@@ -126,8 +128,32 @@ export function FeedLine({ f, selected }: { f: FeedItem; selected?: boolean }) {
     );
   }
 
+  const bar = feedLineBarProps(f, selected);
+
+  if (f.kind === 'system') {
+    return (
+      <Box flexDirection="column" flexShrink={0} {...bar}>
+        <Text dimColor>
+          {prefix}
+          {`${timeStr} ${f.body}`}
+        </Text>
+      </Box>
+    );
+  }
+
+  if (f.kind === 'warning') {
+    return (
+      <Box flexDirection="column" flexShrink={0} {...bar}>
+        <Text color="red" bold>
+          {prefix}
+          {`${timeStr} ⚠ ${f.body}`}
+        </Text>
+      </Box>
+    );
+  }
+
   return (
-    <Box flexDirection="column" flexShrink={0}>
+    <Box flexDirection="column" flexShrink={0} {...bar}>
       <Text color={f.from === 'human' ? 'cyan' : 'blue'} bold>
         {prefix}
         {head}
@@ -170,13 +196,33 @@ export function Feed({
       borderStyle="round"
       borderColor={focus === 'feed' ? 'cyan' : 'gray'}
     >
-      <Box ref={contentRef} flexDirection="column" flexShrink={0} paddingX={1}>
-        {feed.map((f, i) => (
-          <MeasuredBox key={f.id} index={i} onMeasure={onMeasureItem}>
-            <FeedLine f={f} selected={focus === 'feed' && i === selectedIndex} />
-          </MeasuredBox>
-        ))}
-      </Box>
+      {feed.length === 0 ? (
+        <Box
+          ref={contentRef}
+          flexDirection="column"
+          flexShrink={0}
+          paddingX={1}
+          paddingY={1}
+        >
+          <Text dimColor bold>
+            {'◆ 暂无消息'}
+          </Text>
+          <Text dimColor>{'· 在下方输入框输入消息，回车发送给全员'}</Text>
+          <Text dimColor>{'· 开头加 @成员 可定向发送，例如 @planner 你好'}</Text>
+          <Text dimColor>{'· Tab 在 输入框 / 成员列表 / 消息区 之间切换焦点'}</Text>
+        </Box>
+      ) : (
+        <Box ref={contentRef} flexDirection="column" flexShrink={0} paddingX={1}>
+          {feed.map((f, i) => (
+            <React.Fragment key={f.id}>
+              {i > 0 ? <Box height={1} /> : null}
+              <MeasuredBox index={i} onMeasure={onMeasureItem}>
+                <FeedLine f={f} selected={focus === 'feed' && i === selectedIndex} />
+              </MeasuredBox>
+            </React.Fragment>
+          ))}
+        </Box>
+      )}
     </Box>
   );
 }

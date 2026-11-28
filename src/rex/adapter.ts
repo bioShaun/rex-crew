@@ -106,7 +106,77 @@ export interface FocusSelectionResult {
   sessionId: string;
   windowId?: string;
   client?: RexClientInfo;
+  candidateClients?: RexClientInfo[];
   outcome: FocusOutcome;
+}
+
+export function findBlockOwner(inspect: SessionInspectResult, blockId: string): string | undefined {
+  for (const window of inspect.windows) {
+    for (const block of window.blocks || []) {
+      if (block.blockId === blockId) {
+        return block.owner;
+      }
+    }
+  }
+  return undefined;
+}
+
+export async function inferPreferredFocusClientId(
+  adapter: Pick<RexAdapter, 'inspectSession'>,
+  env: Record<string, string | undefined> = process.env
+): Promise<string | undefined> {
+  const explicitClientId = env.REX_CLIENT_ID;
+  if (explicitClientId) {
+    return explicitClientId;
+  }
+
+  const session = env.REX_SESSION;
+  const blockId = env.REX_BLOCK || env.REX_BLOCK_ID;
+  if (!session || !blockId) {
+    return undefined;
+  }
+
+  try {
+    const inspect = await adapter.inspectSession(session);
+    return findBlockOwner(inspect, blockId);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function performFocusClientSelection(
+  selection: FocusSelectionResult,
+  performClientAction: (clientId: string, action: string, params?: Record<string, string>) => Promise<void>
+): Promise<string | undefined> {
+  if (!selection.windowId) {
+    return undefined;
+  }
+
+  const candidates = selection.candidateClients?.length
+    ? selection.candidateClients
+    : selection.client
+      ? [selection.client]
+      : [];
+  let firstError: unknown;
+
+  for (const client of candidates) {
+    try {
+      await performClientAction(client.clientId, 'session.select', {
+        session_id: selection.sessionId,
+        window_id: selection.windowId,
+      });
+      return client.clientId;
+    } catch (err) {
+      if (!firstError) {
+        firstError = err;
+      }
+    }
+  }
+
+  if (firstError) {
+    throw firstError;
+  }
+  return undefined;
 }
 
 /**
@@ -163,19 +233,26 @@ export function resolveFocusSelection(
 
   const consoleBlockOwner = currentBlockOwner ?? fallbackConsoleOwner;
   const candidateIds = [preferredClientId, consoleBlockOwner, targetBlockOwner];
-  let targetClient: RexClientInfo | undefined;
+  const candidateClients: RexClientInfo[] = [];
+  const seenClientIds = new Set<string>();
+  const pushCandidate = (client: RexClientInfo | undefined) => {
+    if (!client || seenClientIds.has(client.clientId)) return;
+    seenClientIds.add(client.clientId);
+    candidateClients.push(client);
+  };
+
   for (const cid of candidateIds) {
     if (!cid) continue;
-    targetClient = appClients.find((c) => c.clientId === cid);
-    if (targetClient) break;
+    pushCandidate(appClients.find((c) => c.clientId === cid));
   }
 
-  if (!targetClient) {
-    targetClient = appClients.find(
-      (c) => c.attachedSessionId === sessionId || c.attachedSessionIds?.includes(sessionId)
-    );
+  for (const client of appClients) {
+    if (client.attachedSessionId === sessionId || client.attachedSessionIds?.includes(sessionId)) {
+      pushCandidate(client);
+    }
   }
 
+  const targetClient = candidateClients[0];
   if (!targetClient) {
     return {
       sessionId,
@@ -188,6 +265,7 @@ export function resolveFocusSelection(
     sessionId,
     windowId: targetWindowId,
     client: targetClient,
+    candidateClients,
     outcome: {
       sessionFocused: true,
       clientSelected: true,

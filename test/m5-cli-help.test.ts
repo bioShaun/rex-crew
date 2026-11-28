@@ -31,6 +31,7 @@ describe('M5 交付项 3: crew --help 与各子命令 --help 完整覆盖 (desig
     expect(code1).toBe(0);
     expect(stdoutLogs.join('\n')).toContain('Usage:');
     expect(stdoutLogs.join('\n')).toContain('crew mission');
+    expect(stdoutLogs.join('\n')).toContain('Bare crew reuses the active mission');
 
     stdoutLogs = [];
     const code2 = await main(['-h']);

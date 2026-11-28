@@ -28,7 +28,7 @@ import { projectInbox } from '../core/inbox.js';
 import { runDaemon } from '../daemon/daemon.js';
 
 export async function main(args: string[], rexAdapter?: RexAdapter): Promise<number> {
-  if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
+  if (args[0] === '--help' || args[0] === '-h') {
     printHelp();
     return 0;
   }
@@ -37,6 +37,10 @@ export async function main(args: string[], rexAdapter?: RexAdapter): Promise<num
   const rex = rexAdapter || new CliRexAdapter();
 
   try {
+    if (args.length === 0 || sub.startsWith('--')) {
+      return await handleQuickStart(args, rex);
+    }
+
     switch (sub) {
       case 'crew':
         return await handleCrew(args.slice(1));
@@ -72,10 +76,205 @@ export async function main(args: string[], rexAdapter?: RexAdapter): Promise<num
   }
 }
 
+const QUICK_START_DEFAULT_GOAL = `目标尚未在启动命令中填写。
+第一阶段目标：等待 human 在 console 中发送的第一条任务消息；收到后把它作为正式 Goal，更新 artifacts/plan.md，再按 crew 流程执行。
+在收到该消息前不要自行扩展任务。如果该消息不是明确任务，继续等待 human 补充。`;
+
+interface QuickStartArgs {
+  crewName: string;
+  title?: string;
+  goal?: string;
+  goalFile?: string;
+  cwd: string;
+  forceNew: boolean;
+  asJson: boolean;
+  hasStartupOverrides: boolean;
+}
+
+function quickStartUsage(): string {
+  return 'Usage: crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]';
+}
+
+function printQuickStartHelp() {
+  console.log(`${quickStartUsage()}
+
+Quick start:
+  Without startup options, reuse the newest active mission in the current workspace.
+  If there is no active mission, start the default pair crew immediately.
+  Startup options (--crew/--title/--goal/--goal-file) or --new always create a new mission.
+
+Options:
+  --crew <name>       Crew template name (default: pair)
+  --title <text>      Mission title (default: current directory name)
+  --goal <text>       Mission goal text
+  --goal-file <path>  Read mission goal from markdown file
+  --cwd <dir>         Working directory (default: current directory)
+  --new               Force starting a new mission even if one is active
+  --json              Output result as JSON
+`);
+}
+
+function parseQuickStartArgs(args: string[]): QuickStartArgs | null {
+  const parsed: QuickStartArgs = {
+    crewName: 'pair',
+    cwd: process.cwd(),
+    forceNew: false,
+    asJson: false,
+    hasStartupOverrides: false,
+  };
+
+  const fail = (message: string): null => {
+    console.error(message);
+    console.error(quickStartUsage());
+    return null;
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    const readValue = (): string | undefined => {
+      if (i + 1 >= args.length) return undefined;
+      return args[++i];
+    };
+
+    if (arg === '--crew') {
+      const value = readValue();
+      if (value === undefined) return fail('Error: --crew requires a value.');
+      parsed.crewName = value;
+      parsed.hasStartupOverrides = true;
+    } else if (arg === '--title') {
+      const value = readValue();
+      if (value === undefined) return fail('Error: --title requires a value.');
+      parsed.title = value;
+      parsed.hasStartupOverrides = true;
+    } else if (arg === '--goal') {
+      const value = readValue();
+      if (value === undefined) return fail('Error: --goal requires a value.');
+      parsed.goal = value;
+      parsed.hasStartupOverrides = true;
+    } else if (arg === '--goal-file') {
+      const value = readValue();
+      if (value === undefined) return fail('Error: --goal-file requires a value.');
+      parsed.goalFile = value;
+      parsed.hasStartupOverrides = true;
+    } else if (arg === '--cwd') {
+      const value = readValue();
+      if (value === undefined) return fail('Error: --cwd requires a value.');
+      parsed.cwd = value;
+    } else if (arg === '--new') {
+      parsed.forceNew = true;
+    } else if (arg === '--json') {
+      parsed.asJson = true;
+    } else {
+      return fail(`Unknown quick-start argument: ${arg}`);
+    }
+  }
+
+  if (parsed.goal !== undefined && parsed.goalFile !== undefined) {
+    return fail('Error: use either --goal or --goal-file, not both.');
+  }
+
+  return parsed;
+}
+
+function defaultQuickStartTitle(cwd: string): string {
+  const base = path.basename(path.resolve(cwd)) || 'crew';
+  return `${base} 协作`;
+}
+
+async function handleQuickStart(args: string[], rex: RexAdapter): Promise<number> {
+  if (args.includes('--help') || args.includes('-h')) {
+    printQuickStartHelp();
+    return 0;
+  }
+
+  const parsed = parseQuickStartArgs(args);
+  if (!parsed) return 2;
+
+  if (parsed.goalFile) {
+    if (!fs.existsSync(parsed.goalFile)) {
+      console.error(`File not found: ${parsed.goalFile}`);
+      return 2;
+    }
+    parsed.goal = fs.readFileSync(parsed.goalFile, 'utf-8');
+  }
+
+  if (parsed.title !== undefined && parsed.title.trim() === '') {
+    console.error('Error: --title must not be empty.');
+    return 2;
+  }
+  if (parsed.goal !== undefined && parsed.goal.trim() === '') {
+    console.error('Error: mission goal must not be empty.');
+    return 2;
+  }
+  if (!fs.existsSync(parsed.cwd) || !fs.statSync(parsed.cwd).isDirectory()) {
+    console.error(`Working directory not found: ${parsed.cwd}`);
+    return 2;
+  }
+
+  const shouldStartNew = parsed.forceNew || parsed.hasStartupOverrides;
+
+  if (!shouldStartNew) {
+    const missions = await listMissions({ cwd: parsed.cwd, rex });
+    const active = missions.find((m) => m.status === 'active');
+    if (active) {
+      await attachMission(active.id, rex, { cwd: parsed.cwd });
+      if (parsed.asJson) {
+        console.log(JSON.stringify({
+          reused: true,
+          id: active.id,
+          title: active.title,
+          cwd: active.cwd,
+          status: active.status,
+        }, null, 2));
+      } else {
+        console.log(`Mission already running: ${active.id} (${active.title})`);
+      }
+      return 0;
+    }
+  }
+
+  const title = parsed.title || defaultQuickStartTitle(parsed.cwd);
+  const goal = parsed.goal || QUICK_START_DEFAULT_GOAL;
+  const res = await startMission(
+    {
+      crewName: parsed.crewName,
+      title,
+      goal,
+      cwd: parsed.cwd,
+    },
+    rex
+  );
+
+  try {
+    await attachMission(res.context.id, rex, { cwd: parsed.cwd });
+  } catch (err: any) {
+    console.error(`Warning: mission started but failed to focus console: ${err?.message || err}`);
+  }
+
+  if (parsed.asJson) {
+    console.log(JSON.stringify({
+      reused: false,
+      id: res.context.id,
+      title,
+      crew: parsed.crewName,
+      cwd: parsed.cwd,
+      sessionLabel: res.sessionLabel,
+      sessionId: res.sessionId,
+    }, null, 2));
+  } else {
+    console.log(`Mission started: ${res.context.id} (${res.sessionLabel})`);
+    if (!parsed.goal) {
+      console.log('Type the first task in the Rex console composer.');
+    }
+  }
+  return 0;
+}
+
 function printHelp() {
   console.log(`crew - Rex-based multi-agent collaboration console
 
 Usage:
+  crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]
   crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
   crew mission ls [--json]
   crew mission show <id> [--json]
@@ -94,6 +293,9 @@ Usage:
   crew role ls | show <name>
   crew daemon <id>
   crew tui <id>
+
+Bare crew reuses the active mission in the current workspace, or starts the default pair crew if none is running.
+Use "crew --new" to force a new mission.
 `);
 }
 

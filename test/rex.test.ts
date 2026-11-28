@@ -212,6 +212,60 @@ describe('FakeRexAdapter (M2 Rex Adapter Layer)', () => {
     expect(fake.lastFocusOutcome?.selectedClientId).toBe('client:env-client');
   });
 
+  test('focus 多 app client 时优先使用发起终端 owner', async () => {
+    const target = await fake.newSession('crew-focus-origin-target', {
+      window: 'console',
+      command: ['bash'],
+    });
+    const origin = await fake.newSession('crew-focus-origin-shell', {
+      window: 'shell',
+      command: ['bash'],
+    });
+    fake.setBlockOwner(origin.blockId, 'client:macbook-pro');
+    fake.setClients([
+      { clientId: 'client:mac-mini', kind: 'app', attachedSessionId: target.sessionId },
+      { clientId: 'client:macbook-pro', kind: 'app', attachedSessionId: target.sessionId },
+    ]);
+
+    delete process.env.REX_CLIENT_ID;
+    delete process.env.REX_CLIENT;
+    process.env.REX_SESSION = origin.sessionId;
+    process.env.REX_BLOCK = origin.blockId;
+
+    await fake.focus('crew-focus-origin-target', target.blockId);
+
+    expect(fake.lastFocusOutcome?.selectedClientId).toBe('client:macbook-pro');
+  });
+
+  test('focus 在首选 app client 拒绝远程动作时尝试下一个候选 client', async () => {
+    const res = await fake.newSession('crew-focus-retry', {
+      window: 'console',
+      command: ['bash'],
+    });
+    fake.setClients([
+      { clientId: 'client:mac-mini', kind: 'app', attachedSessionId: res.sessionId },
+      { clientId: 'client:macbook-pro', kind: 'app', attachedSessionId: res.sessionId },
+    ]);
+
+    fake.performClientAction = async (clientId: string, action: string, params?: Record<string, string>) => {
+      fake.calls.push({ method: 'performClientAction', args: { clientId, action, params } });
+      if (clientId === 'client:mac-mini') {
+        throw new Error('rex -C failed (exit 1): Error: Rex.app is not accepting actions. Turn on Remote Control in its Settings under General.');
+      }
+    };
+
+    await expect(fake.focus('crew-focus-retry', res.blockId)).resolves.toBeUndefined();
+
+    const selectCalls = fake.calls.filter(
+      (c) => c.method === 'performClientAction' && c.args.action === 'session.select'
+    );
+    expect(selectCalls.map((c) => c.args.clientId)).toEqual([
+      'client:mac-mini',
+      'client:macbook-pro',
+    ]);
+    expect(fake.lastFocusOutcome?.selectedClientId).toBe('client:macbook-pro');
+  });
+
   test('killBlock 移除 block 并同步更新 window blockIds', async () => {
     const res = await fake.newSession('crew-kill-block', {
       window: 'main',

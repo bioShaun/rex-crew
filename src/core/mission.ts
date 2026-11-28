@@ -97,6 +97,24 @@ export function generateMissionId(title?: string): string {
   return `${yyyy}${mm}${dd}-${hh}${min}-${slug}`;
 }
 
+export function allocateUniqueMissionId(title: string | undefined, crewHome: string): string {
+  const base = generateMissionId(title);
+  const missionsDir = path.join(crewHome, 'missions');
+  fs.mkdirSync(missionsDir, { recursive: true });
+
+  for (let n = 1; n < 1000; n++) {
+    const candidate = n === 1 ? base : `${base}-${n}`;
+    try {
+      fs.mkdirSync(path.join(missionsDir, candidate));
+      return candidate;
+    } catch (err: any) {
+      if (err?.code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+  throw new Error(`Unable to allocate unique mission id for "${base}"`);
+}
+
 export function createMissionDir(options: {
   id?: string;
   title: string;
@@ -109,7 +127,8 @@ export function createMissionDir(options: {
 }): MissionContext {
   const cwd = options.cwd || process.cwd();
   const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
-  const id = options.id || generateMissionId(options.title);
+  const resolvedCrew = validateCrew(options.crewName);
+  const id = options.id || allocateUniqueMissionId(options.title, crewHome);
   const missionDir = path.join(crewHome, 'missions', id);
 
   const membersDir = path.join(missionDir, 'members');
@@ -122,9 +141,6 @@ export function createMissionDir(options: {
   const missionJsonPath = path.join(missionDir, 'mission.json');
   const goalPath = path.join(missionDir, 'goal.md');
   const daemonLockPath = path.join(missionDir, 'daemon.lock');
-
-  // Load and validate crew
-  const resolvedCrew = validateCrew(options.crewName);
 
   // Write goal.md
   fs.writeFileSync(goalPath, options.goal);
@@ -290,15 +306,13 @@ export async function startMission(
 ): Promise<StartMissionResult> {
   const cwd = options.cwd || process.cwd();
   const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
-  const id = options.id || generateMissionId(options.title);
-  const sessionLabel = `crew-${id}`;
 
   // 1. 校验 crew
   const resolvedCrew = validateCrew(options.crewName);
 
   // 2. 建目录，写 mission.json、goal.md、各成员 brief.md
   const context = createMissionDir({
-    id,
+    id: options.id,
     title: options.title,
     crewName: options.crewName,
     goal: options.goal,
@@ -306,6 +320,8 @@ export async function startMission(
     crewHome,
     skipMemberJoinedEvents: true,
   });
+  const id = context.id;
+  const sessionLabel = `crew-${id}`;
 
   // 3. rex new crew-<id> --window console -c <cwd> -- crew tui <id>
   const sessionRes = await rex.newSession(sessionLabel, {

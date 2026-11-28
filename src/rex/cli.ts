@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  inferPreferredFocusClientId,
+  performFocusClientSelection,
   resolveFocusSelection,
   type RexAdapter,
   type NewSessionResult,
@@ -215,7 +217,7 @@ export class CliRexAdapter implements RexAdapter {
     });
 
     return {
-      sessionId: parsed.session_id,
+      sessionId: parsed.session_id || session,
       label: parsed.label || session,
       windows,
     };
@@ -293,14 +295,19 @@ export class CliRexAdapter implements RexAdapter {
       return;
     }
 
-    const selection = resolveFocusSelection(inspect, clients, target);
+    const preferredClientId = await inferPreferredFocusClientId(this);
+    const selection = resolveFocusSelection(inspect, clients, target, { preferredClientId });
     this.lastFocusOutcome = selection.outcome;
 
-    if (selection.client && selection.windowId) {
-      await this.performClientAction(selection.client.clientId, 'session.select', {
-        session_id: selection.sessionId || session,
-        window_id: selection.windowId,
-      });
+    const selectedClientId = await performFocusClientSelection(selection, (clientId, action, params) =>
+      this.performClientAction(clientId, action, params)
+    );
+    if (selectedClientId) {
+      this.lastFocusOutcome = {
+        sessionFocused: true,
+        clientSelected: true,
+        selectedClientId,
+      };
     }
   }
 

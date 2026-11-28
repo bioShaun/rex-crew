@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import React from 'react';
 import { Box } from 'ink';
 import { render, cleanup } from 'ink-testing-library';
-import { FeedLine } from '../src/tui/Feed.js';
+import { Feed, FeedLine } from '../src/tui/Feed.js';
 import { RoleCard, RolesList, estimateRoleCardHeight, hitTestRoleCard } from '../src/tui/RoleCard.js';
 import { MentionPopup } from '../src/tui/MentionPopup.js';
 import { App } from '../src/tui/App.js';
@@ -1125,6 +1125,105 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
       expect(frame).toContain('oldmember');
       expect(frame).toContain('(已离开)');
       expect(frame).toContain('stopped');
+    });
+  });
+
+  describe('14. r001: Feed 消息区 UI 优化 (空状态与视觉层次)', () => {
+    const r001Item = (
+      id: number,
+      kind: FeedItem['kind'],
+      from: string,
+      to: string[],
+      body: string,
+      extra?: Partial<FeedItem>
+    ): FeedItem => ({
+      id,
+      ts: new Date('2026-11-28T10:00:00Z'),
+      kind,
+      from,
+      to,
+      body,
+      ...extra,
+    });
+
+    it('空 Feed 渲染中文空状态，说明可输入消息与 @ 定向发送', () => {
+      const { lastFrame } = render(<Feed feed={[]} focus="composer" />);
+      const frame = lastFrame() || '';
+      expect(frame).toContain('暂无消息');
+      expect(frame).toContain('回车发送给全员');
+      expect(frame).toContain('@成员');
+      expect(frame).toContain('定向发送');
+    });
+
+    it('App 集成: initialFeed 为空时消息区显示空状态提示', () => {
+      const { lastFrame } = render(
+        <App title="空消息区" initialMembers={testMembers} initialFeed={[]} />
+      );
+      expect(lastFrame() || '').toContain('暂无消息');
+    });
+
+    it('普通消息每一行都带左侧竖线栏，正文缩进在竖线之内', () => {
+      const item = r001Item(1, 'message', 'planner', [], '第一条消息的正文');
+      const frame = render(<FeedLine f={item} />).lastFrame() || '';
+      const lines = frame.split('\n');
+      expect(lines.length).toBeGreaterThanOrEqual(2);
+      for (const line of lines) {
+        expect(line.startsWith('│')).toBe(true);
+      }
+      expect(lines[0]).toContain('@planner → 全员');
+      expect(lines[1]).toContain('第一条消息的正文');
+    });
+
+    it('告警消息带左侧竖线栏并保留 ⚠ 标识，系统行同样带栏', () => {
+      const warn = r001Item(2, 'warning', 'crew', [], '收件提示仍在输入框里未提交');
+      const warnFrame = render(<FeedLine f={warn} />).lastFrame() || '';
+      expect(warnFrame.startsWith('│')).toBe(true);
+      expect(warnFrame).toContain('⚠');
+      expect(warnFrame).toContain('收件提示仍在输入框里未提交');
+
+      const sys = r001Item(3, 'system', 'crew', [], '@executor 已读收件箱');
+      const sysFrame = render(<FeedLine f={sys} />).lastFrame() || '';
+      expect(sysFrame.startsWith('│')).toBe(true);
+      expect(sysFrame).toContain('@executor 已读收件箱');
+    });
+
+    it('选中项使用粗线左边栏 ┃ 且保留 ▸，与普通细线栏区分', () => {
+      const item = r001Item(4, 'message', 'executor', ['planner'], '被选中的回复');
+      const normal = render(<FeedLine f={item} selected={false} />).lastFrame() || '';
+      const selected = render(<FeedLine f={item} selected={true} />).lastFrame() || '';
+      expect(normal).toContain('│');
+      expect(normal).not.toContain('┃');
+      expect(selected).toContain('┃');
+      expect(selected).toContain('▸');
+      expect(selected).not.toEqual(normal);
+    });
+
+    it('相邻两条消息之间有一行空白分隔', () => {
+      const feed: FeedItem[] = [
+        r001Item(1, 'message', 'planner', [], '消息一'),
+        r001Item(2, 'message', 'executor', ['planner'], '消息二'),
+      ];
+      const frame = render(<Feed feed={feed} focus="composer" />).lastFrame() || '';
+      const lines = frame.split('\n');
+      const iBody1 = lines.findIndex((l) => l.includes('消息一'));
+      const iHead2 = lines.findIndex((l) => l.includes('@executor → @planner'));
+      expect(iBody1).toBeGreaterThanOrEqual(0);
+      expect(iHead2).toBeGreaterThan(iBody1);
+      // 分隔行除去边框字符后应为空白（Feed 边框在右侧留下 │）
+      expect(
+        lines.slice(iBody1 + 1, iHead2).some((l) => l.replace(/[│┃]/g, '').trim() === '')
+      ).toBe(true);
+    });
+
+    it('问题卡片仍渲染为圆角卡片且含 ❓ 问你 (回归)', () => {
+      const q = r001Item(5, 'question', 'reviewer', [], '是否确认合并？', {
+        choices: ['确认', '拒绝'],
+      });
+      const frame = render(<FeedLine f={q} />).lastFrame() || '';
+      expect(frame).toContain('❓ 问你');
+      expect(frame).toContain('╭');
+      expect(frame).toContain('╰');
+      expect(frame).toContain('[1] 确认');
     });
   });
 });
