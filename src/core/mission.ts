@@ -165,7 +165,9 @@ export function createMissionDir(options: {
   skipMemberJoinedEvents?: boolean;
   resolvedCrew?: ResolvedCrew;
 }): MissionContext {
-  const cwd = options.cwd || process.cwd();
+  // mission.json 中的 cwd 是后续 findMission/add-role/daemon 的事实来源（N1），
+  // 因此创建时统一存绝对路径，避免相对路径在跨 cwd 复用 CREW_HOME 时失真。
+  const cwd = path.resolve(options.cwd || process.cwd());
   const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
   const resolvedCrew = options.resolvedCrew || validateCrew(options.crewName, loadConfig({ cwd }));
   const id = options.id || allocateUniqueMissionId(options.title, crewHome);
@@ -283,41 +285,48 @@ export function findMission(options?: {
   crewHome?: string;
   cwd?: string;
 }): MissionContext {
-  const cwd = options?.cwd || process.cwd();
-  const crewHome = options?.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
+  const callerCwd = options?.cwd || process.cwd();
+  const crewHome = options?.crewHome || process.env.CREW_HOME || path.join(callerCwd, '.crew');
   const missionsDir = path.join(crewHome, 'missions');
 
   let id = options?.missionId || process.env.CREW_MISSION;
 
   if (!id) {
     if (!fs.existsSync(missionsDir)) {
-      throw new Error(`No missions found in ${missionsDir}`);
+      throw new CrewCliError(`No missions found in ${missionsDir}`, 2);
     }
     const entries = fs.readdirSync(missionsDir).sort().reverse();
     if (entries.length === 0) {
-      throw new Error(`No missions found in ${missionsDir}`);
+      throw new CrewCliError(`No missions found in ${missionsDir}`, 2);
     }
     id = entries[0];
   }
 
   const missionDir = path.join(missionsDir, id);
   if (!fs.existsSync(missionDir)) {
-    throw new Error(`Mission not found: ${id} at ${missionDir}`);
+    throw new CrewCliError(`Mission not found: ${id} at ${missionDir}`, 2);
   }
 
   const missionJsonPath = path.join(missionDir, 'mission.json');
   let title = id;
+  let missionCwd: string | undefined;
   if (fs.existsSync(missionJsonPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(missionJsonPath, 'utf-8'));
       if (parsed.title) title = parsed.title;
+      if (typeof parsed.cwd === 'string' && parsed.cwd.length > 0) {
+        missionCwd = parsed.cwd;
+      }
     } catch {}
   }
 
   return {
     id,
     title,
-    cwd,
+    // N1：mission 的工作区以 mission.json 为准。调用者可能从另一个 cwd
+    // 通过共享 CREW_HOME 操作该 mission；add-role/daemon/TUI 都依赖这个
+    // cwd 做配置查找和 Rex block 启动目录。
+    cwd: missionCwd || callerCwd,
     missionDir,
     eventsPath: path.join(missionDir, 'events.ndjson'),
     rosterPath: path.join(missionDir, 'roster.json'),
@@ -350,7 +359,7 @@ export async function startMission(
   options: StartMissionOptions,
   rex: RexAdapter
 ): Promise<StartMissionResult> {
-  const cwd = options.cwd || process.cwd();
+  const cwd = path.resolve(options.cwd || process.cwd());
   const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
 
   // 0. 解析 crew 自举方式（design §6/§10，D2）：编译二进制用 process.execPath 自举
@@ -478,14 +487,12 @@ export async function listMissions(options?: {
   crewHome?: string;
   cwd?: string;
   rex?: RexAdapter;
+  /** Rex 状态探针失败时回调；本地 mission 数据仍照常返回（D7） */
+  onRexError?: (error: unknown) => void;
 }): Promise<MissionSummary[]> {
   const cwd = options?.cwd || process.cwd();
   const crewHome = options?.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
   const missionsDir = path.join(crewHome, 'missions');
-
-  if (!fs.existsSync(missionsDir)) {
-    return [];
-  }
 
   let activeSessions: Set<string> | undefined;
   if (options?.rex) {
@@ -496,7 +503,13 @@ export async function listMissions(options?: {
         activeSessions.add(s.sessionId);
         activeSessions.add(s.label);
       }
-    } catch {}
+    } catch (err) {
+      options?.onRexError?.(err);
+    }
+  }
+
+  if (!fs.existsSync(missionsDir)) {
+    return [];
   }
 
   const entries = fs.readdirSync(missionsDir).sort().reverse();
@@ -557,7 +570,13 @@ export interface MissionDetail {
 
 export async function showMission(
   missionId?: string,
-  options?: { crewHome?: string; cwd?: string; rex?: RexAdapter }
+  options?: {
+    crewHome?: string;
+    cwd?: string;
+    rex?: RexAdapter;
+    /** Rex 状态探针失败时回调；本地 mission 数据仍照常返回（D7） */
+    onRexError?: (error: unknown) => void;
+  }
 ): Promise<MissionDetail> {
   const ctx = findMission({
     missionId,
@@ -577,7 +596,9 @@ export async function showMission(
         (s) => s.label === `crew-${ctx.id}` || s.sessionId === missionData.rex_session_id
       );
       status = active ? 'active' : 'ended';
-    } catch {}
+    } catch (err) {
+      options?.onRexError?.(err);
+    }
   }
 
   const warnings = extractMissionWarnings(events);

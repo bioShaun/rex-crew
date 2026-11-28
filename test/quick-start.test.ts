@@ -84,7 +84,9 @@ describe('Quick start root command', () => {
         title: 'Existing Mission',
         crewName: 'pair',
         goal: 'Existing goal',
-        cwd: testRoot,
+        // B2：裸 crew 只复用“当前工作区”的 mission；这里 CREW_HOME 被测试显式共享，
+        // 因此 mission cwd 必须与 bare crew 的 process.cwd() 一致。
+        cwd: process.cwd(),
         crewHome,
       },
       fakeRex

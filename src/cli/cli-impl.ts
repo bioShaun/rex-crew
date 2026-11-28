@@ -27,6 +27,141 @@ import { parseRecipients } from '../core/address.js';
 import { projectInbox } from '../core/inbox.js';
 import { runDaemon } from '../daemon/daemon.js';
 
+class CliUsageError extends Error {
+  readonly exitCode = 2;
+
+  constructor(message: string, usage?: string) {
+    super(usage ? `${message}\n${usage}` : message);
+    this.name = 'CliUsageError';
+  }
+}
+
+function throwUsage(message: string, usage?: string): never {
+  throw new CliUsageError(message, usage);
+}
+
+function isFlagLike(arg: string): boolean {
+  return arg.startsWith('-') && arg !== '-';
+}
+
+function unknownArgument(arg: string, usage?: string): never {
+  if (isFlagLike(arg)) {
+    return throwUsage(`Unknown flag: ${arg}`, usage);
+  }
+  return throwUsage(`Unexpected argument: ${arg}`, usage);
+}
+
+function readValue(args: string[], index: number, flag: string, usage?: string): string {
+  if (index + 1 >= args.length) {
+    throwUsage(`Error: ${flag} requires a value.`, usage);
+  }
+  return args[index + 1];
+}
+
+function parseIntegerValue(raw: string, label: string, options?: { min?: number; usage?: string }): number {
+  if (!/^[+-]?\d+$/.test(raw)) {
+    throwUsage(`Error: ${label} must be an integer.`, options?.usage);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throwUsage(`Error: ${label} must be an integer.`, options?.usage);
+  }
+  if (options?.min !== undefined && value < options.min) {
+    throwUsage(`Error: ${label} must be >= ${options.min}.`, options?.usage);
+  }
+  return value;
+}
+
+function readIntValue(
+  args: string[],
+  index: number,
+  flag: string,
+  options?: { min?: number; usage?: string }
+): number {
+  return parseIntegerValue(readValue(args, index, flag, options?.usage), flag, options);
+}
+
+function validateMissionFlagValue(missionId: string | undefined, usage?: string): void {
+  if (missionId !== undefined && missionId.trim() === '') {
+    throwUsage('Error: --mission requires a non-empty mission id.', usage);
+  }
+}
+
+function requireWriteMissionContext(
+  explicitMissionId: string | undefined,
+  command: string,
+  usage?: string
+): void {
+  validateMissionFlagValue(explicitMissionId, usage);
+  if (!process.env.CREW_MISSION && explicitMissionId === undefined) {
+    throwUsage(
+      `Error: ${command} is a write command. Run inside a mission (CREW_MISSION) or pass --mission <id>; refusing to select the latest mission implicitly.`,
+      usage
+    );
+  }
+}
+
+function normalizeWorkspacePath(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function readTextFileForFlag(filePath: string, flag: string, usage?: string): string {
+  if (!fs.existsSync(filePath)) {
+    throwUsage(`Error: file not found for ${flag}: ${filePath}`, usage);
+  }
+  try {
+    return fs.readFileSync(filePath, 'utf-8');
+  } catch (err: any) {
+    throwUsage(`Error: cannot read ${flag} file ${filePath}: ${err?.message || err}`, usage);
+  }
+}
+
+function formatErrorDetail(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+function warnRexUnreachable(err: unknown): void {
+  const detail = formatErrorDetail(err);
+  console.error(`Warning: Rex server unreachable; showing local mission data only.${detail ? ` (${detail})` : ''}`);
+}
+
+function parseMissionOnlyArgs(args: string[], usage: string): string | undefined {
+  let missionId: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--mission') {
+      missionId = readValue(args, i, arg, usage);
+      i++;
+    } else {
+      unknownArgument(arg, usage);
+    }
+  }
+  validateMissionFlagValue(missionId, usage);
+  return missionId;
+}
+
+function rejectAllArgs(args: string[], usage: string): void {
+  if (args.length > 0) unknownArgument(args[0], usage);
+}
+
+function parseExactlyOnePositional(args: string[], usage: string, label: string): string {
+  if (args.length !== 1) {
+    throwUsage(`Error: expected exactly one ${label}.`, usage);
+  }
+  const value = args[0];
+  if (isFlagLike(value)) unknownArgument(value, usage);
+  if (value.trim() === '') {
+    throwUsage(`Error: ${label} must not be empty.`, usage);
+  }
+  return value;
+}
+
 export async function main(args: string[], rexAdapter?: RexAdapter): Promise<number> {
   if (args[0] === '--help' || args[0] === '-h') {
     printHelp();
@@ -114,7 +249,7 @@ Options:
 `);
 }
 
-function parseQuickStartArgs(args: string[]): QuickStartArgs | null {
+function parseQuickStartArgs(args: string[]): QuickStartArgs {
   const parsed: QuickStartArgs = {
     crewName: 'pair',
     cwd: process.cwd(),
@@ -122,55 +257,41 @@ function parseQuickStartArgs(args: string[]): QuickStartArgs | null {
     asJson: false,
     hasStartupOverrides: false,
   };
-
-  const fail = (message: string): null => {
-    console.error(message);
-    console.error(quickStartUsage());
-    return null;
-  };
+  const usage = quickStartUsage();
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    const readValue = (): string | undefined => {
-      if (i + 1 >= args.length) return undefined;
-      return args[++i];
-    };
 
     if (arg === '--crew') {
-      const value = readValue();
-      if (value === undefined) return fail('Error: --crew requires a value.');
-      parsed.crewName = value;
+      parsed.crewName = readValue(args, i, arg, usage);
+      i++;
       parsed.hasStartupOverrides = true;
     } else if (arg === '--title') {
-      const value = readValue();
-      if (value === undefined) return fail('Error: --title requires a value.');
-      parsed.title = value;
+      parsed.title = readValue(args, i, arg, usage);
+      i++;
       parsed.hasStartupOverrides = true;
     } else if (arg === '--goal') {
-      const value = readValue();
-      if (value === undefined) return fail('Error: --goal requires a value.');
-      parsed.goal = value;
+      parsed.goal = readValue(args, i, arg, usage);
+      i++;
       parsed.hasStartupOverrides = true;
     } else if (arg === '--goal-file') {
-      const value = readValue();
-      if (value === undefined) return fail('Error: --goal-file requires a value.');
-      parsed.goalFile = value;
+      parsed.goalFile = readValue(args, i, arg, usage);
+      i++;
       parsed.hasStartupOverrides = true;
     } else if (arg === '--cwd') {
-      const value = readValue();
-      if (value === undefined) return fail('Error: --cwd requires a value.');
-      parsed.cwd = value;
+      parsed.cwd = readValue(args, i, arg, usage);
+      i++;
     } else if (arg === '--new') {
       parsed.forceNew = true;
     } else if (arg === '--json') {
       parsed.asJson = true;
     } else {
-      return fail(`Unknown quick-start argument: ${arg}`);
+      unknownArgument(arg, usage);
     }
   }
 
   if (parsed.goal !== undefined && parsed.goalFile !== undefined) {
-    return fail('Error: use either --goal or --goal-file, not both.');
+    throwUsage('Error: use either --goal or --goal-file, not both.', usage);
   }
 
   return parsed;
@@ -188,34 +309,32 @@ async function handleQuickStart(args: string[], rex: RexAdapter): Promise<number
   }
 
   const parsed = parseQuickStartArgs(args);
-  if (!parsed) return 2;
+  const usage = quickStartUsage();
 
   if (parsed.goalFile) {
-    if (!fs.existsSync(parsed.goalFile)) {
-      console.error(`File not found: ${parsed.goalFile}`);
-      return 2;
-    }
-    parsed.goal = fs.readFileSync(parsed.goalFile, 'utf-8');
+    parsed.goal = readTextFileForFlag(parsed.goalFile, '--goal-file', usage);
   }
 
   if (parsed.title !== undefined && parsed.title.trim() === '') {
-    console.error('Error: --title must not be empty.');
-    return 2;
+    throwUsage('Error: --title must not be empty.', usage);
   }
   if (parsed.goal !== undefined && parsed.goal.trim() === '') {
-    console.error('Error: mission goal must not be empty.');
-    return 2;
+    throwUsage('Error: mission goal must not be empty.', usage);
   }
+
+  parsed.cwd = normalizeWorkspacePath(parsed.cwd);
   if (!fs.existsSync(parsed.cwd) || !fs.statSync(parsed.cwd).isDirectory()) {
-    console.error(`Working directory not found: ${parsed.cwd}`);
-    return 2;
+    throwUsage(`Working directory not found: ${parsed.cwd}`, usage);
   }
 
   const shouldStartNew = parsed.forceNew || parsed.hasStartupOverrides;
 
   if (!shouldStartNew) {
     const missions = await listMissions({ cwd: parsed.cwd, rex });
-    const active = missions.find((m) => m.status === 'active');
+    const currentWorkspace = normalizeWorkspacePath(parsed.cwd);
+    const active = missions.find(
+      (m) => m.status === 'active' && normalizeWorkspacePath(m.cwd) === currentWorkspace
+    );
     if (active) {
       await attachMission(active.id, rex, { cwd: parsed.cwd });
       if (parsed.asJson) {
@@ -277,7 +396,7 @@ Usage:
   crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]
   crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
   crew mission ls [--json]
-  crew mission show <id> [--json]
+  crew mission show [<id>] [--json]
   crew mission stop <id>
   crew mission attach <id>
   crew mission feed [<id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]
@@ -319,6 +438,7 @@ Subcommands:
       console.log('Usage: crew crew ls');
       return 0;
     }
+    rejectAllArgs(args.slice(1), 'Usage: crew crew ls');
     for (const [name, cfg] of bundle.crews.entries()) {
       console.log(`${name.padEnd(16)} ${cfg.description || ''}`);
     }
@@ -330,15 +450,11 @@ Subcommands:
       console.log('Usage: crew crew show <name>');
       return 0;
     }
-    const name = args[1];
-    if (!name) {
-      console.error('Usage: crew crew show <name>');
-      return 2;
-    }
+    const name = parseExactlyOnePositional(args.slice(1), 'Usage: crew crew show <name>', 'crew name');
     const crew = bundle.crews.get(name);
     if (!crew) {
       console.error(`Crew "${name}" not found.`);
-      return 1;
+      return 2;
     }
     console.log(`Name:        ${crew.name}`);
     console.log(`Description: ${crew.description}`);
@@ -356,11 +472,7 @@ Subcommands:
       console.log('Usage: crew crew check <name>');
       return 0;
     }
-    const name = args[1];
-    if (!name) {
-      console.error('Usage: crew crew check <name>');
-      return 2;
-    }
+    const name = parseExactlyOnePositional(args.slice(1), 'Usage: crew crew check <name>', 'crew name');
     try {
       const resolved = validateCrew(name, bundle);
       console.log(`OK: Crew "${resolved.name}" is valid (${resolved.members.length} members).`);
@@ -394,6 +506,7 @@ Subcommands:
       console.log('Usage: crew role ls');
       return 0;
     }
+    rejectAllArgs(args.slice(1), 'Usage: crew role ls');
     for (const [name, cfg] of bundle.roles.entries()) {
       console.log(`${name.padEnd(16)} (runtime: ${cfg.runtime}, default handle: ${cfg.handle})`);
     }
@@ -405,15 +518,11 @@ Subcommands:
       console.log('Usage: crew role show <name>');
       return 0;
     }
-    const name = args[1];
-    if (!name) {
-      console.error('Usage: crew role show <name>');
-      return 2;
-    }
+    const name = parseExactlyOnePositional(args.slice(1), 'Usage: crew role show <name>', 'role name');
     const role = bundle.roles.get(name);
     if (!role) {
       console.error(`Role "${name}" not found.`);
-      return 1;
+      return 2;
     }
     console.log(`Name:    ${role.name}`);
     console.log(`Handle:  ${role.handle}`);
@@ -437,8 +546,8 @@ Options:
 `);
     return 0;
   }
-  const missionFlagIdx = args.indexOf('--mission');
-  const missionId = missionFlagIdx !== -1 ? args[missionFlagIdx + 1] : undefined;
+  const usage = 'Usage: crew roster [--mission <id>]';
+  const missionId = parseMissionOnlyArgs(args, usage);
   const ctx = findMission({ missionId });
 
   if (!fs.existsSync(ctx.rosterPath)) {
@@ -469,8 +578,8 @@ Options:
 `);
     return 0;
   }
-  const missionFlagIdx = args.indexOf('--mission');
-  const missionId = missionFlagIdx !== -1 ? args[missionFlagIdx + 1] : undefined;
+  const usage = 'Usage: crew brief [--mission <id>]';
+  const missionId = parseMissionOnlyArgs(args, usage);
   const ctx = findMission({ missionId });
   const handle = process.env.CREW_HANDLE;
 
@@ -524,6 +633,7 @@ Options:
 `);
     return 0;
   }
+  const usage = 'Usage: crew msg post [--to <handle>]... [--file <path>] [--report <path>] [--mission <id>] [text]';
   let missionId: string | undefined;
   let reportPath: string | undefined;
   let filePath: string | undefined;
@@ -533,30 +643,35 @@ Options:
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--mission') {
-      missionId = args[++i];
+      missionId = readValue(args, i, arg, usage);
+      i++;
     } else if (arg === '--to') {
-      explicitTo.push(args[++i]);
+      const value = readValue(args, i, arg, usage);
+      if (value.trim() === '') throwUsage('Error: --to requires a non-empty handle.', usage);
+      explicitTo.push(value);
+      i++;
     } else if (arg === '--report') {
-      reportPath = args[++i];
+      reportPath = readValue(args, i, arg, usage);
+      i++;
     } else if (arg === '--file') {
-      filePath = args[++i];
+      filePath = readValue(args, i, arg, usage);
+      i++;
+    } else if (isFlagLike(arg)) {
+      unknownArgument(arg, usage);
     } else {
       textParts.push(arg);
     }
   }
 
+  requireWriteMissionContext(missionId, 'crew msg post', usage);
+
   let body = textParts.join(' ').trim();
-  if (filePath) {
-    if (!fs.existsSync(filePath)) {
-      console.error(`File not found: ${filePath}`);
-      return 2;
-    }
-    body = fs.readFileSync(filePath, 'utf-8').trim();
+  if (filePath !== undefined) {
+    body = readTextFileForFlag(filePath, '--file', usage).trim();
   }
 
   if (!body) {
-    console.error('Error: Empty message body.');
-    return 2;
+    throwUsage('Error: Empty message body.', usage);
   }
 
   const ctx = findMission({ missionId });
@@ -604,6 +719,7 @@ Options:
 `);
     return 0;
   }
+  const usage = 'Usage: crew msg read [--all] [--since <seq>] [--from <handle>] [--mission <id>]';
   let isAll = false;
   let sinceSeq: number | undefined;
   let fromHandle: string | undefined;
@@ -614,13 +730,20 @@ Options:
     if (arg === '--all') {
       isAll = true;
     } else if (arg === '--since') {
-      sinceSeq = parseInt(args[++i], 10);
+      sinceSeq = readIntValue(args, i, arg, { min: 0, usage });
+      i++;
     } else if (arg === '--from') {
-      fromHandle = args[++i];
+      fromHandle = readValue(args, i, arg, usage);
+      if (fromHandle.trim() === '') throwUsage('Error: --from requires a non-empty handle.', usage);
+      i++;
     } else if (arg === '--mission') {
-      missionId = args[++i];
+      missionId = readValue(args, i, arg, usage);
+      i++;
+    } else {
+      unknownArgument(arg, usage);
     }
   }
+  validateMissionFlagValue(missionId, usage);
 
   const ctx = findMission({ missionId });
   const handle = process.env.CREW_HANDLE || 'human';
@@ -731,6 +854,7 @@ Options:
 `);
     return 0;
   }
+  const usage = 'Usage: crew ask "question" --choice <A> --choice <B> ... [--mission <id>]';
   let missionId: string | undefined;
   const choices: string[] = [];
   const textParts: string[] = [];
@@ -738,18 +862,25 @@ Options:
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--choice') {
-      choices.push(args[++i]);
+      const value = readValue(args, i, arg, usage);
+      if (value.trim() === '') throwUsage('Error: --choice requires a non-empty value.', usage);
+      choices.push(value);
+      i++;
     } else if (arg === '--mission') {
-      missionId = args[++i];
+      missionId = readValue(args, i, arg, usage);
+      i++;
+    } else if (isFlagLike(arg)) {
+      unknownArgument(arg, usage);
     } else {
       textParts.push(arg);
     }
   }
 
+  requireWriteMissionContext(missionId, 'crew ask', usage);
+
   const question = textParts.join(' ').trim();
   if (!question) {
-    console.error('Usage: crew ask "question" --choice <A> --choice <B> ...');
-    return 2;
+    throwUsage('Error: empty question.', usage);
   }
 
   const ctx = findMission({ missionId });
@@ -826,6 +957,7 @@ Options:
 `);
     return 0;
   }
+  const usage = 'Usage: crew answer <qid> <choice> [--note <text>] [--mission <id>]';
   let missionId: string | undefined;
   let note: string | undefined;
   const positional: string[] = [];
@@ -833,20 +965,25 @@ Options:
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--note') {
-      note = args[++i];
+      note = readValue(args, i, arg, usage);
+      i++;
     } else if (arg === '--mission') {
-      missionId = args[++i];
+      missionId = readValue(args, i, arg, usage);
+      i++;
+    } else if (isFlagLike(arg)) {
+      unknownArgument(arg, usage);
     } else {
       positional.push(arg);
     }
   }
 
-  if (positional.length < 2) {
-    console.error('Usage: crew answer <qid> <choice> [--note <text>]');
-    return 2;
+  if (positional.length !== 2) {
+    throwUsage('Error: answer requires exactly <qid> and <choice>.', usage);
   }
 
-  const qid = parseInt(positional[0], 10);
+  requireWriteMissionContext(missionId, 'crew answer', usage);
+
+  const qid = parseIntegerValue(positional[0], '<qid>', { min: 1, usage });
   const choiceInput = positional[1];
 
   const ctx = findMission({ missionId });
@@ -925,32 +1062,50 @@ Options:
 `);
       return 0;
     }
+    const usage = 'Usage: crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]';
     let crewName = '';
     let title = '';
     let goal = '';
+    let goalProvided = false;
+    let goalFile: string | undefined;
     let cwd = process.cwd();
     let asJson = false;
 
     for (let i = 1; i < args.length; i++) {
-      if (args[i] === '--crew' && args[i + 1]) {
-        crewName = args[++i];
-      } else if (args[i] === '--title' && args[i + 1]) {
-        title = args[++i];
-      } else if (args[i] === '--goal' && args[i + 1]) {
-        goal = args[++i];
-      } else if (args[i] === '--goal-file' && args[i + 1]) {
-        const p = args[++i];
-        goal = fs.readFileSync(p, 'utf-8');
-      } else if (args[i] === '--cwd' && args[i + 1]) {
-        cwd = args[++i];
-      } else if (args[i] === '--json') {
+      const arg = args[i];
+      if (arg === '--crew') {
+        crewName = readValue(args, i, arg, usage);
+        i++;
+      } else if (arg === '--title') {
+        title = readValue(args, i, arg, usage);
+        i++;
+      } else if (arg === '--goal') {
+        goal = readValue(args, i, arg, usage);
+        goalProvided = true;
+        i++;
+      } else if (arg === '--goal-file') {
+        goalFile = readValue(args, i, arg, usage);
+        i++;
+      } else if (arg === '--cwd') {
+        cwd = readValue(args, i, arg, usage);
+        if (cwd.trim() === '') throwUsage('Error: --cwd requires a non-empty directory.', usage);
+        i++;
+      } else if (arg === '--json') {
         asJson = true;
+      } else {
+        unknownArgument(arg, usage);
       }
     }
 
-    if (!crewName || !title || !goal) {
-      console.error('Usage: crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]');
-      return 2;
+    if (goalProvided && goalFile !== undefined) {
+      throwUsage('Error: use either --goal or --goal-file, not both.', usage);
+    }
+    if (goalFile !== undefined) {
+      goal = readTextFileForFlag(goalFile, '--goal-file', usage);
+    }
+
+    if (!crewName.trim() || !title.trim() || !goal.trim()) {
+      throwUsage('Error: mission start requires non-empty --crew, --title, and (--goal or --goal-file).', usage);
     }
 
     const res = await startMission({ crewName, title, goal, cwd }, rex);
@@ -971,8 +1126,26 @@ Options:
 `);
       return 0;
     }
-    const asJson = args.includes('--json');
-    const missions = await listMissions({ rex });
+    const usage = 'Usage: crew mission ls [--json]';
+    let asJson = false;
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--json') {
+        asJson = true;
+      } else {
+        unknownArgument(arg, usage);
+      }
+    }
+
+    let rexProbeError: unknown;
+    let rexProbeFailed = false;
+    const missions = await listMissions({
+      rex,
+      onRexError: (err) => {
+        rexProbeFailed = true;
+        rexProbeError = err;
+      },
+    });
     if (asJson) {
       console.log(JSON.stringify(missions, null, 2));
     } else {
@@ -980,21 +1153,49 @@ Options:
         console.log(`${m.id.padEnd(28)} ${m.status.padEnd(8)} ${m.title}`);
       }
     }
+    if (rexProbeFailed) {
+      warnRexUnreachable(rexProbeError);
+      return 3;
+    }
     return 0;
   }
 
   if (op === 'show') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission show <id> [--json]
+      console.log(`Usage: crew mission show [<id>] [--json]
 
 Options:
   --json              Output mission details as JSON
 `);
       return 0;
     }
-    const id = args[1];
-    const asJson = args.includes('--json');
-    const detail = await showMission(id, { rex });
+    const usage = 'Usage: crew mission show [<id>] [--json]';
+    let asJson = false;
+    const positional: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--json') {
+        asJson = true;
+      } else if (isFlagLike(arg)) {
+        unknownArgument(arg, usage);
+      } else {
+        positional.push(arg);
+      }
+    }
+    if (positional.length > 1) {
+      throwUsage(`Unexpected argument: ${positional[1]}`, usage);
+    }
+    const id = positional[0];
+
+    let rexProbeError: unknown;
+    let rexProbeFailed = false;
+    const detail = await showMission(id, {
+      rex,
+      onRexError: (err) => {
+        rexProbeFailed = true;
+        rexProbeError = err;
+      },
+    });
     if (asJson) {
       console.log(JSON.stringify(detail, null, 2));
     } else {
@@ -1026,6 +1227,10 @@ Options:
         console.log('  None');
       }
     }
+    if (rexProbeFailed) {
+      warnRexUnreachable(rexProbeError);
+      return 3;
+    }
     return 0;
   }
 
@@ -1038,11 +1243,17 @@ Arguments:
 `);
       return 0;
     }
-    const id = args[1];
-    if (!id) {
-      console.error('Usage: crew mission stop <id>');
-      return 2;
+    const usage = 'Usage: crew mission stop <id>';
+    const positional: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (isFlagLike(arg)) unknownArgument(arg, usage);
+      else positional.push(arg);
     }
+    if (positional.length !== 1) {
+      throwUsage('Error: mission stop requires exactly one mission id.', usage);
+    }
+    const id = positional[0];
     await stopMission(id, rex);
     console.log(`Mission stopped: ${id}`);
     return 0;
@@ -1057,11 +1268,17 @@ Arguments:
 `);
       return 0;
     }
-    const id = args[1];
-    if (!id) {
-      console.error('Usage: crew mission attach <id>');
-      return 2;
+    const usage = 'Usage: crew mission attach <id>';
+    const positional: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (isFlagLike(arg)) unknownArgument(arg, usage);
+      else positional.push(arg);
     }
+    if (positional.length !== 1) {
+      throwUsage('Error: mission attach requires exactly one mission id.', usage);
+    }
+    const id = positional[0];
     await attachMission(id, rex);
     return 0;
   }
@@ -1080,6 +1297,7 @@ Options:
 `);
       return 0;
     }
+    const usage = 'Usage: crew mission feed [<id>] [--mission <id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]';
     let missionId: string | undefined;
     let follow = false;
     let types: string[] | undefined;
@@ -1090,32 +1308,42 @@ Options:
 
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
-      if (a === '--mission' && args[i + 1]) {
-        missionId = args[++i];
+      if (a === '--mission') {
+        missionId = readValue(args, i, a, usage);
+        i++;
       } else if (a === '--follow') {
         follow = true;
       } else if (a === '--types') {
-        if (!args[i + 1] || args[i + 1].startsWith('-')) {
-          console.error('Error: --types requires a comma-separated list of types');
-          return 2;
+        const rawTypes = readValue(args, i, a, usage);
+        types = rawTypes.split(',').map((s) => s.trim()).filter(Boolean);
+        if (types.length === 0) {
+          throwUsage('Error: --types requires a comma-separated list of types.', usage);
         }
-        types = args[++i].split(',').map((s) => s.trim()).filter(Boolean);
-      } else if (a === '--from' && args[i + 1]) {
-        from = args[++i].replace(/^@/, '');
-      } else if (a === '--since' && args[i + 1]) {
-        const parsedSince = parseInt(args[++i], 10);
-        if (isNaN(parsedSince) || parsedSince < 0) {
-          console.error('Error: --since must be a non-negative integer');
-          return 2;
-        }
-        since = parsedSince;
+        i++;
+      } else if (a === '--from') {
+        const rawFrom = readValue(args, i, a, usage);
+        from = rawFrom.replace(/^@/, '');
+        if (!from) throwUsage('Error: --from requires a non-empty handle.', usage);
+        i++;
+      } else if (a === '--since') {
+        since = readIntValue(args, i, a, { min: 0, usage });
+        i++;
       } else if (a === '--json') {
         asJson = true;
-      } else if (!a.startsWith('-')) {
+      } else if (isFlagLike(a)) {
+        unknownArgument(a, usage);
+      } else {
         positional.push(a);
       }
     }
 
+    validateMissionFlagValue(missionId, usage);
+    if (positional.length > 1) {
+      throwUsage(`Unexpected argument: ${positional[1]}`, usage);
+    }
+    if (missionId && positional.length === 1) {
+      throwUsage('Error: use either positional mission id or --mission, not both.', usage);
+    }
     if (!missionId && positional.length > 0) {
       missionId = positional[0];
     }
@@ -1165,18 +1393,24 @@ Options:
   const resolvePositionalTarget = (
     positional: string[],
     flagMissionId: string | undefined,
-    flagTarget: string
+    flagTarget: string,
+    usage: string
   ): { missionId: string | undefined; target: string } => {
-    if (flagTarget || positional.length === 0) {
+    if (flagTarget && positional.length > 0) {
+      throwUsage(`Unexpected argument: ${positional[0]}`, usage);
+    }
+    if (positional.length === 0) {
       return { missionId: flagMissionId, target: flagTarget };
     }
     if (positional.length === 1) {
       return { missionId: flagMissionId, target: positional[0] };
     }
-    if (!flagMissionId) {
+    if (positional.length === 2 && !flagMissionId) {
+      // 兼容旧的 “<mission> <target>” 形式；在 mission 外仍不会被接受，
+      // 因为写命令必须显式 --mission（D6）。
       return { missionId: positional[0], target: positional[1] };
     }
-    return { missionId: flagMissionId, target: positional[0] };
+    throwUsage(`Unexpected argument: ${positional[flagMissionId ? 1 : 2] || positional[0]}`, usage);
   };
 
   if (op === 'add-role') {
@@ -1197,6 +1431,8 @@ Options:
       return 0;
     }
 
+    const usage = 'Usage: crew mission add-role <role> [--mission <id>] [--handle <h>] [--runtime <r>] [--task <text>] [--arg <arg>]...';
+    let explicitMissionId: string | undefined;
     let missionId: string | undefined;
     let role = '';
     let handle: string | undefined;
@@ -1207,30 +1443,42 @@ Options:
 
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
-      if (a === '--mission' && args[i + 1]) {
-        missionId = args[++i];
-      } else if (a === '--role' && args[i + 1]) {
-        role = args[++i];
-      } else if (a === '--handle' && args[i + 1]) {
-        handle = args[++i];
-      } else if (a === '--runtime' && args[i + 1]) {
-        runtime = args[++i];
-      } else if (a === '--task' && args[i + 1]) {
-        task = args[++i];
-      } else if (a === '--arg' && args[i + 1]) {
-        extraArgs.push(args[++i]);
-      } else if (a === '--args' && args[i + 1]) {
-        extraArgs.push(...args[++i].split(','));
-      } else if (!a.startsWith('-')) {
+      if (a === '--mission') {
+        explicitMissionId = readValue(args, i, a, usage);
+        missionId = explicitMissionId;
+        i++;
+      } else if (a === '--role') {
+        role = readValue(args, i, a, usage);
+        i++;
+      } else if (a === '--handle') {
+        handle = readValue(args, i, a, usage);
+        i++;
+      } else if (a === '--runtime') {
+        runtime = readValue(args, i, a, usage);
+        i++;
+      } else if (a === '--task') {
+        task = readValue(args, i, a, usage);
+        i++;
+      } else if (a === '--arg') {
+        extraArgs.push(readValue(args, i, a, usage));
+        i++;
+      } else if (a === '--args') {
+        const rawArgs = readValue(args, i, a, usage);
+        if (rawArgs.trim() === '') throwUsage('Error: --args requires a non-empty comma-separated list.', usage);
+        extraArgs.push(...rawArgs.split(','));
+        i++;
+      } else if (isFlagLike(a)) {
+        unknownArgument(a, usage);
+      } else {
         positional.push(a);
       }
     }
 
-    ({ missionId, target: role } = resolvePositionalTarget(positional, missionId, role));
+    requireWriteMissionContext(explicitMissionId, 'crew mission add-role', usage);
+    ({ missionId, target: role } = resolvePositionalTarget(positional, missionId, role, usage));
 
     if (!role) {
-      console.error('Usage: crew mission add-role <role> [--mission <id>] [--handle <h>] [--runtime <r>] [--task <text>]');
-      return 2;
+      throwUsage('Error: mission add-role requires a role name.', usage);
     }
 
     const res = await addRoleToMission(
@@ -1261,26 +1509,33 @@ Options:
       return 0;
     }
 
+    const usage = 'Usage: crew mission remove-role <handle> [--mission <id>]';
+    let explicitMissionId: string | undefined;
     let missionId: string | undefined;
     let targetHandle = '';
     const positional: string[] = [];
 
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
-      if (a === '--mission' && args[i + 1]) {
-        missionId = args[++i];
-      } else if (a === '--handle' && args[i + 1]) {
-        targetHandle = args[++i];
-      } else if (!a.startsWith('-')) {
+      if (a === '--mission') {
+        explicitMissionId = readValue(args, i, a, usage);
+        missionId = explicitMissionId;
+        i++;
+      } else if (a === '--handle') {
+        targetHandle = readValue(args, i, a, usage);
+        i++;
+      } else if (isFlagLike(a)) {
+        unknownArgument(a, usage);
+      } else {
         positional.push(a);
       }
     }
 
-    ({ missionId, target: targetHandle } = resolvePositionalTarget(positional, missionId, targetHandle));
+    requireWriteMissionContext(explicitMissionId, 'crew mission remove-role', usage);
+    ({ missionId, target: targetHandle } = resolvePositionalTarget(positional, missionId, targetHandle, usage));
 
     if (!targetHandle) {
-      console.error('Usage: crew mission remove-role <handle> [--mission <id>]');
-      return 2;
+      throwUsage('Error: mission remove-role requires a handle.', usage);
     }
 
     const res = await removeRoleFromMission(
@@ -1307,7 +1562,7 @@ Arguments:
 `);
     return 0;
   }
-  const missionId = args[0];
+  const missionId = parseExactlyOnePositional(args, 'Usage: crew daemon <mission-id>', 'mission id');
   return await runDaemon(missionId);
 }
 
@@ -1320,11 +1575,14 @@ Arguments:
 `);
     return 0;
   }
-  const missionId = args[0];
+  const missionId = parseExactlyOnePositional(args, 'Usage: crew tui <mission-id>', 'mission id');
   try {
     const { runTui } = await import('../tui/runner.js');
     return await runTui({ missionId, rex: rexAdapter });
   } catch (err: any) {
+    if (typeof err?.exitCode === 'number') {
+      throw err;
+    }
     console.error(`Error running TUI: ${err?.message || err}`);
     return 1;
   }

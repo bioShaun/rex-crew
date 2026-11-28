@@ -180,8 +180,8 @@ describe('M4 Console TUI 真实 Mission 对接集成测试 (design.md §9, §12)
     unmount();
   });
 
-  it('CLI crew tui 在任务不存在时返回错误退出码 1', async () => {
+  it('CLI crew tui 在任务不存在时返回引用错误退出码 2', async () => {
     const code = await main(['tui', 'non-existent-mission-id-999999']);
-    expect(code).toBe(1);
+    expect(code).toBe(2);
   });
 });
