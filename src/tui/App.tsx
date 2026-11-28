@@ -4,7 +4,12 @@ import { BELL_STATES, type Member, type FeedItem, type Focus } from './types.js'
 import type { MissionState } from '../daemon/status.js';
 import { parseLeadingMentions } from '../core/address.js';
 import { Feed, formatFeedAllPlainText, type BoxMetricsRect } from './Feed.js';
-import { RolesList, hitTestRoleCard } from './RoleCard.js';
+import {
+  RolesList,
+  computeRolesWindow,
+  getRolesViewportHeight,
+  hitTestRoleCard,
+} from './RoleCard.js';
 import { Composer } from './Composer.js';
 import { MentionPopup, getMentionMaxItems, hitTestMentionPopup } from './MentionPopup.js';
 import { ZoomView, getZoomBodyHeight, type ZoomMode } from './ZoomView.js';
@@ -94,6 +99,7 @@ export function App({
 
   const [focus, setFocus] = useState<Focus>('composer');
   const [sel, setSel] = useState<number>(0);
+  const [rolesScrollTop, setRolesScrollTop] = useState<number>(0);
   const [text, setText] = useState<string>('');
   const [cur, setCur] = useState<number>(0);
   const [toast, setToast] = useState<string>('');
@@ -124,9 +130,6 @@ export function App({
   const [mentionSel, setMentionSel] = useState<number>(0);
   const [mentionDismissed, setMentionDismissed] = useState<boolean>(false);
   const lastMentionAnchorRef = useRef<number | null>(null);
-
-  // 测量 RoleCard 位置 Map
-  const { ref: measuredCardsRef, onMeasure: handleMeasureCard } = useMeasuredMap();
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRoleClickRef = useRef<{ index: number; time: number } | null>(null);
@@ -642,6 +645,16 @@ export function App({
   const rolesWidth = 36;
   const leftWidth = Math.max(30, columns - rolesWidth);
   const feedH = Math.max(3, rows - 1 - 3 - 1);
+  const rolesPanelHeight = Math.max(0, rows - 2);
+  const rolesViewportHeight = getRolesViewportHeight(rolesPanelHeight);
+  const rolesWindow = computeRolesWindow(members, rolesViewportHeight, sel, rolesScrollTop);
+
+  useEffect(() => {
+    if (rolesScrollTop !== rolesWindow.scrollTop) {
+      setRolesScrollTop(rolesWindow.scrollTop);
+    }
+  }, [rolesScrollTop, rolesWindow.scrollTop]);
+
   const stateColor =
     state === 'NEEDS YOU'
       ? 'magenta'
@@ -700,7 +713,13 @@ export function App({
     const relY = y - 3;
     if (relY < 0) return;
 
-    const idx = hitTestRoleCard(relY, members, measuredCardsRef.current);
+    const idx = hitTestRoleCard(
+      relY,
+      members,
+      undefined,
+      rolesWindow.scrollTop,
+      rolesWindow.viewportHeight
+    );
     if (idx < 0 || idx >= members.length) return;
 
     setSel(idx);
@@ -782,7 +801,8 @@ export function App({
           selIndex={sel}
           focus={focus}
           width={rolesWidth}
-          onMeasureCard={handleMeasureCard}
+          height={rolesPanelHeight}
+          scrollTop={rolesWindow.scrollTop}
         />
       </Box>
 
