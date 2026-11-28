@@ -229,25 +229,19 @@ export function createMissionDir(options: {
     }
   }
 
-  // Write roster.json
-  fs.writeFileSync(rosterPath, JSON.stringify({ members: rosterMembers }, null, 2));
+  // Write roster.json / mission.json via atomic replacement. JSON files are read
+  // concurrently by console/daemon/CLI; a failed or interrupted write must never
+  // expose a half-written object (B6/#16).
+  writeJsonAtomic(rosterPath, { members: rosterMembers });
 
-  // Write mission.json
-  fs.writeFileSync(
-    missionJsonPath,
-    JSON.stringify(
-      {
-        id,
-        title: options.title,
-        cwd,
-        crew: resolvedCrew,
-        rex_session_id: options.rexSessionId || '',
-        created_at: new Date().toISOString(),
-      },
-      null,
-      2
-    )
-  );
+  writeJsonAtomic(missionJsonPath, {
+    id,
+    title: options.title,
+    cwd,
+    crew: resolvedCrew,
+    rex_session_id: options.rexSessionId || '',
+    created_at: new Date().toISOString(),
+  });
 
   // Write members/<handle>/brief.md for each member
   const rosterSummary = formatRosterSummary(resolvedCrew.members);
@@ -451,12 +445,12 @@ export async function startMission(
     }
 
     // 更新 roster.json
-    writeRosterAtomic(context.rosterPath, { members: rosterMembers });
+    writeJsonAtomic(context.rosterPath, { members: rosterMembers });
 
     // 更新 mission.json 中的 rex_session_id
     const missionJson = JSON.parse(fs.readFileSync(context.missionJsonPath, 'utf-8'));
     missionJson.rex_session_id = sessionRes.sessionId;
-    fs.writeFileSync(context.missionJsonPath, JSON.stringify(missionJson, null, 2));
+    writeJsonAtomic(context.missionJsonPath, missionJson);
 
   } catch (err) {
     if (sessionStarted) {
@@ -464,6 +458,12 @@ export async function startMission(
         await rex.killSession(sessionLabel);
       } catch {}
     }
+    // D11/#17：mission start 失败不保留半成品 mission。context 只有在本函数
+    // 成功创建新目录后才会存在；显式 id 撞已有目录会在 createMissionDir 阶段
+    // 直接抛出，不进入这个 catch，因此不会误删用户已有目录。
+    try {
+      fs.rmSync(context.missionDir, { recursive: true, force: true });
+    } catch {}
     throw err;
   }
 
@@ -853,10 +853,27 @@ function assertHumanOperator(callerHandle: string | undefined, action: 'add' | '
   }
 }
 
-function writeRosterAtomic(rosterPath: string, rosterData: any): void {
-  const tmpRoster = `${rosterPath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpRoster, JSON.stringify(rosterData, null, 2));
-  fs.renameSync(tmpRoster, rosterPath);
+let jsonAtomicWriteCounter = 0;
+
+/**
+ * 原子写 JSON 文件：先写同目录唯一临时文件，再 rename 替换目标。
+ * 任一阶段失败都清理临时文件；目标要么保持旧完整版本，要么一次性换成新完整版本，
+ * 不会让并发读取方看到半个 JSON（B6/#16）。
+ */
+export function writeJsonAtomic(filePath: string, data: any): void {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${jsonAtomicWriteCounter++}`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2));
+    fs.renameSync(tmpPath, filePath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {}
+    }
+  }
 }
 
 function latestMemberLeftEvents(events: CrewEvent[]): Map<string, CrewEvent> {
@@ -1160,7 +1177,7 @@ export async function addRoleToMission(
   };
   rosterData.members = rosterData.members || [];
   rosterData.members.push(newMemberRecord);
-  writeRosterAtomic(ctx.rosterPath, rosterData);
+  writeJsonAtomic(ctx.rosterPath, rosterData);
 
   return {
     missionId: ctx.id,
@@ -1239,7 +1256,7 @@ export async function removeRoleFromMission(
     freshRosterData.members = freshMembers.map((m: any) =>
       m.handle === options.handle ? updatedMember : m
     );
-    writeRosterAtomic(ctx.rosterPath, freshRosterData);
+    writeJsonAtomic(ctx.rosterPath, freshRosterData);
   }
 
   if (blockId) {
