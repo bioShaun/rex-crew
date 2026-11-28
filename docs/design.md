@@ -165,7 +165,7 @@ command = "claude"
 
 ### 5.3 收件箱规则（照搬 Runner）
 
-- 显式 `--to` 优先；否则文本开头连续的 `@handle`（可带 `:` 或 `,`）定址；都没有就是广播。句中的 `@` 不算定址。未知 handle 报错。
+- 显式 `--to` 优先；否则文本开头连续的 `@handle`（可带 `:` 或 `,`）定址；都没有就是广播。句中的 `@` 不算定址。未知 handle 报错。写入事件的 `body`：仅当收件人来自句首 `@mention` 时剥离这些 mention（剥离后为空则拒绝发送），显式 `--to` 保持原文；CLI 与 TUI 共用同一定址实现，同一输入写出相同 body。
 - 收件箱 = 其他人发出、`to` 为空或包含自己的 `message`/`answer`。**自己发的广播不进自己的收件箱。** 中途加入的成员从 `joined_seq` 之后算起。
 - `crew msg read`：打印未读，再附最多 10 行"其他成员间往来"摘要；flush 成功后追加 `inbox_read{up_to: 本次打印的最后一条收件 seq}`。读取过程中新到的消息不算已读。
 - `--all`：打印加入以来全部 crew 消息，同样只确认已打印的收件。`--since` / `--from` 只用于查看，**不确认**。
@@ -282,14 +282,14 @@ crew roster                         # 查看成员与状态
 |---|---|---|
 | 全局 | Tab / Shift+Tab | composer → roles → feed 循环切换（composer 中光标前是 `@前缀` 时，Tab 补全 handle） |
 | 全局 | PgUp / PgDn | 滚动 feed；离开底部后暂停跟随，End 回到底部 |
-| composer | Enter | 发送。定址规则同 §5.3；以 `/a <n> [附注]` 开头时回答最近一个未答问题 |
+| composer | Enter | 发送。定址规则同 §5.3；以 `/a <n> [附注]` 开头时回答最近一个未答问题，`/a #<qid> <n> [附注]` 回答指定问题；无 choices 的问题 `/a [#qid] <回答文本>` 自由作答。未知 qid、已回答、序号越界或格式错误都明确提示，不静默降级为广播 |
 | composer | ←→ Ctrl+A/E/U、Backspace | 行内编辑 |
 | roles | ↑↓、Enter | 选成员；Enter 执行 `rex focus -s <session> <block>` 跳到它的窗口 |
 | feed | ↑↓、End | 逐行滚动、回到底部 |
 
 ### 9.3 数据
 
-- console 用核心库尾随 `events.ndjson` 渲染 feed，并自己算各成员的未读数；投递状态和 mission 状态读 daemon 写的信号事件。
+- console 用核心库尾随 `events.ndjson` 渲染 feed，并自己算各成员的未读数；投递状态和 mission 状态读 daemon 写的信号事件。Feed 只含 `message`/`question`/`answer` 与可行动的投递告警（如 `unsubmitted`）；`inbox_read` 等信号事件与 Rex `program_status` 状态事件不进 Feed（避免高频状态行刷屏），成员实时状态只体现在角色卡片。
 - 成员实时状态直接订阅 `rex events`（和原型一样），不依赖 daemon。
 - 发消息和回答问题调用核心库，以 `from:"human"` 追加。
 - 中文输入法：用 Ink 8 的 `useCursor().setCursorPosition`，把真实光标放到 composer 的插入点（x 用 `string-width` 计算）。

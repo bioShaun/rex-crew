@@ -24,7 +24,7 @@ import {
   type CrewEvent,
   type QuestionEvent,
 } from '../core/events.js';
-import { parseRecipients } from '../core/address.js';
+import { parseRecipients, parseLeadingMentions } from '../core/address.js';
 import { projectInbox } from '../core/inbox.js';
 import { runDaemon } from '../daemon/daemon.js';
 
@@ -692,6 +692,16 @@ Options:
     return 2;
   }
 
+  // D8：仅当收件人来自句首 @mention 时，body 剥离这些 mention；
+  // 显式 --to 或无 mention（广播）时保持原文。
+  let eventBody = body;
+  if (explicitTo.length === 0) {
+    eventBody = parseLeadingMentions(body).body;
+    if (!eventBody) {
+      throwUsage('Error: message body is empty after removing leading @mentions.', usage);
+    }
+  }
+
   const from = process.env.CREW_HANDLE || 'human';
   const attrs: any = {};
   if (reportPath) {
@@ -702,12 +712,12 @@ Options:
     type: 'message',
     from,
     to: recipients,
-    body,
+    body: eventBody,
     attrs: Object.keys(attrs).length > 0 ? attrs : undefined,
   });
 
   const dest = recipients.length > 0 ? recipients.map((r) => `@${r}`).join(', ') : 'all';
-  console.log(`[#${event.seq}] @${from} -> ${dest}: ${body.slice(0, 80)}`);
+  console.log(`[#${event.seq}] @${from} -> ${dest}: ${eventBody.slice(0, 80)}`);
   return 0;
 }
 

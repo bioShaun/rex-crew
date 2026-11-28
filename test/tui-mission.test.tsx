@@ -66,14 +66,16 @@ describe('M4 Console TUI 真实 Mission 对接集成测试 (design.md §9, §12)
     expect(frame2).toContain('已收到工单，开始初始化');
 
     // 4. 模拟 Rex 状态变更事件推送 (program_status_changed)
+    // #25 后状态事件不再产生临时 feed 行，实时状态只体现在成员卡片；
+    // 卡片宽度有限会截断长 msg，这里用短消息断言卡片更新。
     fakeRex.setBlockProgramStatus(sessionRes.blockId, {
       state: 'working',
-      msg: 'Running integration check',
+      msg: 'integration check',
       app: 'pi',
     });
     await tick(50);
     const frame3 = lastFrame() || '';
-    expect(frame3).toContain('Running integration check');
+    expect(frame3).toContain('integration check');
 
     // 5. 模拟人类在控制台回答问题并写入 events.ndjson
     stdin.write('/a 1 附注测试');

@@ -141,7 +141,9 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
       expect(frame).toContain('是否使用 unsafe 快速模式？');
       expect(frame).toContain('[1] 是');
       expect(frame).toContain('[2] 否');
-      expect(frame).toContain('输入 /a <序号> [附注] 回答');
+      expect(frame).toContain('输入 /a [#qid] <序号> [附注] 回答');
+      // D9：卡片展示 qid，供 /a #<qid> 定址
+      expect(frame).toContain('(#10)');
     });
 
     it('已答问题卡片: 显示已回答的选项内容，不再提示未答', () => {
@@ -160,7 +162,7 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
       expect(frame).toContain('❓ 问你');
       expect(frame).toContain('会话超时时间？');
       expect(frame).toContain('已回答：30 分钟（沿用历史配置）');
-      expect(frame).not.toContain('输入 /a <序号> [附注] 回答');
+      expect(frame).not.toContain('输入 /a [#qid] <序号> [附注] 回答');
     });
   });
 

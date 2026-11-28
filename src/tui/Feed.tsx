@@ -55,8 +55,19 @@ function formatQuestionChoices(choices?: string[]): string | null {
   return choices.map((c, i) => `[${i + 1}] ${c}`).join('   ');
 }
 
-function formatQuestionStatus(answered?: string): string {
-  return answered ? `已回答：${answered}` : '输入 /a <序号> [附注] 回答';
+function questionQid(item: FeedItem): number {
+  return item.qid ?? item.id;
+}
+
+// D9：提示 `/a #<qid>` 定址形式；无 choices 的问题（N8）提示自由文本回答。
+function formatQuestionStatus(item: FeedItem): string {
+  if (item.answered) return `已回答：${item.answered}`;
+  const hasChoices = Array.isArray(item.choices) && item.choices.length > 0;
+  return hasChoices ? '输入 /a [#qid] <序号> [附注] 回答' : '输入 /a [#qid] <回答> 回答';
+}
+
+function formatQuestionTitle(item: FeedItem, head: string, selected?: boolean): string {
+  return `${selected ? '▸ ' : ''}${head}  ❓ 问你 (#${questionQid(item)})`;
 }
 
 export function formatFeedItemPlainText(item: FeedItem): string {
@@ -70,10 +81,10 @@ export function formatFeedItemPlainText(item: FeedItem): string {
 
   const head = formatFeedHead(item);
   if (item.kind === 'question') {
-    const parts = [`${head}  ❓ 问你`, item.body];
+    const parts = [formatQuestionTitle(item, head), item.body];
     const choicesLine = formatQuestionChoices(item.choices);
     if (choicesLine) parts.push(choicesLine);
-    parts.push(formatQuestionStatus(item.answered));
+    parts.push(formatQuestionStatus(item));
     return parts.join('\n');
   }
 
@@ -110,7 +121,7 @@ export function FeedLine({ f, selected }: { f: FeedItem; selected?: boolean }) {
 
   const head = formatFeedHead(f);
   if (f.kind === 'question') {
-    const qTitle = `${selected ? '▸ ' : ''}${head}  ❓ 问你`;
+    const qTitle = formatQuestionTitle(f, head, selected);
     const choicesLine = formatQuestionChoices(f.choices);
     return (
       <Box
@@ -123,7 +134,7 @@ export function FeedLine({ f, selected }: { f: FeedItem; selected?: boolean }) {
         <Text color={selected ? 'cyan' : 'magenta'}>{qTitle}</Text>
         <Text>{f.body}</Text>
         {choicesLine && <Text>{choicesLine}</Text>}
-        <Text dimColor>{formatQuestionStatus(f.answered)}</Text>
+        <Text dimColor>{formatQuestionStatus(f)}</Text>
       </Box>
     );
   }

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { Box, Text, useApp, useInput, useStdin, useWindowSize, useBoxMetrics } from 'ink';
 import { BELL_STATES, type Member, type FeedItem, type Focus } from './types.js';
 import type { MissionState } from '../daemon/status.js';
+import { parseLeadingMentions } from '../core/address.js';
 import { Feed, formatFeedAllPlainText, type BoxMetricsRect } from './Feed.js';
 import { RolesList, hitTestRoleCard } from './RoleCard.js';
 import { Composer } from './Composer.js';
@@ -45,23 +46,6 @@ function useMeasuredMap(): {
     ref.current.set(idx, metrics);
   }, []);
   return { ref, onMeasure };
-}
-
-function parseAddress(text: string, handles: string[]) {
-  const to: string[] = [];
-  const unknown: string[] = [];
-  let rest = text.trimStart();
-  for (;;) {
-    const m = rest.match(/^@([a-z0-9][a-z0-9_-]*)[,:]?(?:\s+|$)/);
-    if (!m) break;
-    if (handles.includes(m[1])) {
-      if (!to.includes(m[1])) to.push(m[1]);
-    } else if (!unknown.includes(m[1])) {
-      unknown.push(m[1]);
-    }
-    rest = rest.slice(m[0].length);
-  }
-  return { to, unknown, body: rest };
 }
 
 function formatMissionStateLabel(state: string): string {
@@ -288,22 +272,81 @@ export function App({
       setCur(0);
     };
 
-    // Check /a command
-    const ansMatch = raw.match(/^\/a\s+(\d+)\s*(.*)$/);
-    if (ansMatch) {
-      const qIndex = Number(ansMatch[1]) - 1;
-      const q = feed.findLast((f) => f.kind === 'question' && !f.answered);
-      const choice = q?.choices?.[qIndex];
-      if (!q || !choice) {
-        flash('没有待回答的问题，或序号无效');
-        return;
+    // /a 回答命令（D9）：/a #<qid> <n> [附注]、/a <n> [附注]；
+    // 无 choices 的问题（N8）用 /a [#<qid>] <回答文本> 作答。
+    // 以 /a 开头（后接空白或结尾）一律按回答命令解析：
+    // 未知 qid、越界、格式错误都必须明确报错，不得静默降级为广播消息。
+    const ansCmd = raw.match(/^\/a(?:\s+(.*))?$/);
+    if (ansCmd) {
+      const rest = (ansCmd[1] ?? '').trimStart();
+      let qid: number | undefined;
+      let remainder = rest;
+      if (rest.startsWith('#')) {
+        const qidMatch = rest.match(/^#(\d+)(?:\s+|$)/);
+        if (!qidMatch) {
+          flash('无效 qid 格式，用法：/a #<qid> <序号|回答> [附注]');
+          return;
+        }
+        qid = Number(qidMatch[1]);
+        remainder = rest.slice(qidMatch[0].length);
       }
-      const note = ansMatch[2]?.trim() || undefined;
+
+      let q: FeedItem | undefined;
+      if (qid !== undefined) {
+        q = feed.find((f) => f.kind === 'question' && (f.qid ?? f.id) === qid);
+        if (!q) {
+          flash(`未找到问题 #${qid}`);
+          return;
+        }
+        if (q.answered) {
+          flash(`问题 #${qid} 已回答过`);
+          return;
+        }
+      } else {
+        q = feed.findLast((f) => f.kind === 'question' && !f.answered);
+        if (!q) {
+          flash('没有待回答的问题');
+          return;
+        }
+      }
+
+      const choices = q.choices ?? [];
+      let choice: string;
+      let note: string | undefined;
+      if (choices.length > 0) {
+        const tokenMatch = remainder.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+        const token = tokenMatch?.[1] ?? '';
+        if (!token) {
+          flash(`请给出选项序号（1-${choices.length}）`);
+          return;
+        }
+        if (!/^\d+$/.test(token)) {
+          flash(`无效序号 "${token}"：请输入 1-${choices.length}`);
+          return;
+        }
+        const idx = Number(token);
+        if (idx < 1 || idx > choices.length) {
+          flash(`序号 ${idx} 超出范围（1-${choices.length}）`);
+          return;
+        }
+        choice = choices[idx - 1];
+        note = tokenMatch?.[2]?.trim() || undefined;
+      } else {
+        // N8：无 choices 的问题，/a 之后的全部文本即回答正文
+        const textAnswer = remainder.trim();
+        if (!textAnswer) {
+          flash('请给出回答文本');
+          return;
+        }
+        choice = textAnswer;
+        note = undefined;
+      }
+
       const answered = choice + (note ? `（${note}）` : '');
 
       clearComposer();
       setFeed((fs) => [
-        ...fs.map((f) => (f.id === q.id ? { ...f, answered } : f)),
+        ...fs.map((f) => (f.id === q!.id ? { ...f, answered } : f)),
         {
           id: feedIdCounter++,
           ts: new Date(),
@@ -315,7 +358,7 @@ export function App({
       ]);
 
       if (onAnswer) {
-        onAnswer(q.id, choice, note);
+        onAnswer(q.qid ?? q.id, choice, note);
       }
 
       setMembers((ms) =>
@@ -327,12 +370,19 @@ export function App({
     }
 
     // Normal message. Unknown leading handles must not silently turn into a broadcast.
-    const { to, unknown, body } = parseAddress(raw, handles);
+    // D8：仅在收件人来自句首 @mention 时剥离这些 mention（与 CLI 共用同一实现）。
+    const { handles: mentioned, body: stripped } = parseLeadingMentions(raw);
+    const unknown = mentioned.filter((h) => !handles.includes(h));
     if (unknown.length > 0) {
       flash(`Unknown handle: ${unknown.map((h) => '@' + h).join(', ')}`);
       return;
     }
-    const messageBody = body.length > 0 ? body : raw;
+    if (mentioned.length > 0 && stripped.length === 0) {
+      flash('消息正文为空：@成员 后需要输入内容');
+      return;
+    }
+    const to = mentioned;
+    const messageBody = stripped;
     const newItem: FeedItem = {
       id: feedIdCounter++,
       ts: new Date(),

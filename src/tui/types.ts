@@ -31,6 +31,8 @@ export interface FeedItem {
   body: string;
   choices?: string[];
   answered?: string;
+  /** question 的 qid（= 事件 seq），用于 /a #<qid> 定址与卡片展示 */
+  qid?: number;
 }
 
 export type Focus = 'composer' | 'roles' | 'feed';

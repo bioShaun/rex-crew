@@ -73,7 +73,6 @@ export function MissionApp({
   const rexSessionId = missionData.rex_session_id || `crew-${context.id}`;
 
   const lastProcessedSeq = useRef<number>(0);
-  const ephemeralIdRef = useRef<number>(-1);
   const questionMap = useRef<Map<number, FeedItem>>(new Map());
   const liveStatusRef = useRef<Map<string, { state?: RunState; msg?: string; runtime?: string }>>(new Map());
 
@@ -93,6 +92,8 @@ export function MissionApp({
   const [missionState, setMissionState] = useState<string | undefined>(lastMissionStateRef.current);
 
   // Function to convert raw events into feed items and update state
+  // #25：inbox_read 等信号事件不进 Feed（避免状态行刷屏）；未读数仍由
+  // projectInbox 在 buildMembersSnapshot 中计算。
   const parseEventsToFeed = (events: CrewEvent[]): FeedItem[] => {
     const items: FeedItem[] = [];
     const qMap = questionMap.current;
@@ -124,6 +125,7 @@ export function MissionApp({
           to: [],
           body: e.body,
           choices: e.choices,
+          qid: e.qid || e.seq,
         };
         qMap.set(e.qid || e.seq, item);
         items.push(item);
@@ -140,15 +142,6 @@ export function MissionApp({
           from: 'human',
           to: q ? [q.from] : [],
           body: `回答：${answeredText}`,
-        });
-      } else if (e.type === 'inbox_read') {
-        items.push({
-          id: e.seq,
-          ts: new Date(e.ts),
-          kind: 'system',
-          from: 'crew',
-          to: [],
-          body: `@${e.from} 已读收件箱 (inbox_read)`,
         });
       } else if (e.type === 'delivery') {
         if (e.state === 'unsubmitted') {
@@ -325,6 +318,8 @@ export function MissionApp({
               msg: liveMsg,
               runtime: liveRuntime,
             });
+            // #25：program_status_changed 只更新成员卡片实时状态，不再写临时 feed 行
+            //（高频状态事件会刷屏；left 成员 block 的残留事件也因此不再混入 Feed）。
             setMembers((prev) =>
               prev.map((m) => {
                 if (m.block === blockId && !m.left && m.state !== 'failed') {
@@ -338,18 +333,6 @@ export function MissionApp({
                 return m;
               })
             );
-            const ephId = ephemeralIdRef.current--;
-            setFeed((prev) => [
-              ...prev,
-              {
-                id: ephId,
-                ts: new Date(),
-                kind: 'system',
-                from: 'crew',
-                to: [],
-                body: `…${blockId.slice(-4)} → ${rec.state || '?'} ${rec.msg || ''}`,
-              },
-            ]);
           }
         });
       } catch (err: unknown) {
