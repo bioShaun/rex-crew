@@ -13,6 +13,9 @@ import {
   type FocusOutcome,
 } from './adapter.js';
 
+/** design §7.1：单次 rex 控制命令的最长阻塞时间；events 长订阅不适用。 */
+export const REX_COMMAND_TIMEOUT = 10_000;
+
 export function formatKillBlockArgs(session: string, blockId: string): string[] {
   return ['block', 'close', '-s', session, blockId];
 }
@@ -65,10 +68,12 @@ function extractOwner(raw: any): string | undefined {
 
 export class CliRexAdapter implements RexAdapter {
   private rexBin: string;
+  private commandTimeout: number;
   public lastFocusOutcome?: FocusOutcome;
 
-  constructor(rexBin = 'rex') {
+  constructor(rexBin = 'rex', commandTimeout = REX_COMMAND_TIMEOUT) {
     this.rexBin = rexBin;
+    this.commandTimeout = commandTimeout;
   }
 
   private run(args: string[], input?: string): string {
@@ -76,6 +81,7 @@ export class CliRexAdapter implements RexAdapter {
       encoding: 'utf-8',
       input,
       maxBuffer: 10 * 1024 * 1024,
+      timeout: this.commandTimeout,
     });
 
     if (res.error) {

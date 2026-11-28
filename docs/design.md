@@ -196,6 +196,7 @@ crew roster                         # 查看成员与状态
 
 - 日志尾随：inotify（`fs.watch`）提示变化，加 500 ms 兜底读取；每批读完再统一计算各成员未读数（同一批里"读 A、收 B"不能丢 B 的唤醒）。
 - 成员状态：`rex events -s <session> --json` 中的 `program_status_changed`（§13 F2），断线自动重连；启动和重连时对每个成员 `rex block call ... program_status` 取一次快照。
+- Rex 控制命令（`spawnSync` 实现的单次调用）统一使用 10 s 的 `REX_COMMAND_TIMEOUT`，避免 rex 卡住时无限冻结 daemon。`rex events` 是长订阅，不适用该 timeout；本阶段不做异步改造。
 - 定时对账：每 30 s。读序固定：先 `listBlocks` 取快照，再读 events 判 left；对每个候选成员查询 `process`（含 await）之后、判死前**再读一次** events。block 缺失只可能发生在 remove-role 的 `member_left` 落盘之后，第一次读即可识别；第二次读用于覆盖 process 查询期间到达、由 kill 引起的 `child_exited`（其 `member_left` 在第一次读之后才写入）。
 
 ### 7.2 就绪判定
@@ -214,14 +215,14 @@ crew roster                         # 查看成员与状态
 
 ### 7.3 一次投递
 
-1. 重读未读数，为 0 则放弃。
-2. 记录投递前快照：Rex 状态、`rex capture --trim` 的最后 6 行。
+1. 记录投递前快照：Rex 状态、`rex capture --trim` 的最后 6 行。
+2. 对未读 notice，在 `rex send` 前重读一次未读数，为 0 则放弃；brief notice 不以未读为前提。放弃只发生在 `sendText` 前，不写 `delivery` 结果；一旦 `sendText` 发出就不做撤回或可取消投递。
 3. `rex send` 一行 ASCII 文本：`[crew] 2 new messages - run: crew msg read`。全 ASCII，避免各 TUI 的输入法或字宽问题；正文永不进 argv。
 4. 等 `SUBMIT_DELAY`，再 `rex send-key enter`。
 5. 在 `CONFIRM_WINDOW` 内收集证据：
    - **confirmed**：状态变为 `working`，或 notice 从底部区域消失且没有新出现在输入行。
    - **unsubmitted**：notice 仍在底部输入区域、状态没变 → 立即补发**一次** `enter`；仍残留就进入 `leftover`，写 `delivery{state:"unsubmitted"}`。
-   - **unverified**：证据不明确 → 保留积压，等下一次 idle 事件或退避后再试。
+   - **unverified**：证据不明确 → 保留积压，等下一次 idle 事件或 `REDELIVERY_BACKOFF` 退避后再试。
 6. 任何结果都**不**改变已读状态；只有成员 `crew msg read` 才会清掉积压。
 
 | 常量 | 初值 | 来源 |
@@ -235,6 +236,9 @@ crew roster                         # 查看成员与状态
 ### 7.4 残留与重试
 
 - 有 `leftover` 时，后续只补回车，不再敲文本。每条 notice 合计最多补 2 次回车（含 §7.3 第 5 步那一次），且只在 `ready` 时补；仍残留就保持 `leftover`，等人去按回车。
+- `unverified` 后的退避是 `REDELIVERY_BACKOFF`；收到新的 `idle`/`done` 状态事件或未读数增加会清零该退避，允许提前重试。
+- 冷却按未读批次而不是数量快照判定。投递未读 notice 时以 `sendText` 前最后投影的最大未读 `seq` 标记本批；完成投递结果或后续投影时重新检查 `currentWatermark` 与未读 seq。`currentWatermark` 覆盖本批上界表示本批已读，confirmed interval 与 unverified backoff 都不得继续压住后续批次；确认窗口内出现更大 seq 的未读时，unverified backoff 也不生效。因此“读 A、收 B”同批到达且数量不变仍视为批次替换。该批次状态只在 daemon 内存中保存，不扩展事件 schema。
+- 未读 notice confirmed 后，若同一批积压仍未读，下一条未读 notice 至少间隔 `REDELIVERY_INTERVAL`；`idle` 事件不清零这个间隔。积压被 `msg read` 清空后该间隔结束，之后的新未读可立即提醒。brief notice 不触发该间隔。
 - 成员 `msg read` 清空积压时，取消所有等待中的尝试。
 - 判断"notice 是否残留"只看屏幕底部区域。每个 runtime 可在 `runtimes.toml` 配 `composer_rows`（默认 3）；聊天记录里回显的同一行文字不能算残留。
 

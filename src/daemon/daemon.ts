@@ -17,6 +17,11 @@ import { appendEvent, readEvents, type CrewEvent } from '../core/events.js';
 import { projectInbox } from '../core/inbox.js';
 import { loadConfig, type ConfigBundle } from '../core/config.js';
 
+/** design §7.3：confirmed 的未读 notice 仍未被读取时，两次文本 notice 的最小间隔。 */
+export const REDELIVERY_INTERVAL = 30_000;
+/** design §7.3：unverified 后同一积压两次投递尝试的最小间隔。 */
+export const REDELIVERY_BACKOFF = 120_000;
+
 export interface DaemonOptions {
   missionId?: string;
   cwd?: string;
@@ -54,19 +59,30 @@ interface MemberTrackState {
 
   isLeftover: boolean;
   leftoverNoticeText?: string;
+  leftoverRequiresUnread: boolean;
+  leftoverBatchMaxSeq: number | null;
   enterRetryCount: number;
 
   unreadCount: number;
+  unreadMaxSeq: number | null;
   unreadSince: number | null;
   stuckWarned: boolean;
 
   hasDeliveredBriefNotice: boolean;
   isDelivering: boolean;
   unverifiedRetryAfter: number;
+  unverifiedBatchMaxSeq: number | null;
+  confirmedRedeliveryAfter: number;
+  confirmedBatchMaxSeq: number | null;
 
   lastRecordedStatus?: string;
   lastRecordedStatusMsg?: string;
   lastStatusEventAt: number;
+}
+
+/** sendText 前最后一次 inbox 投影捕获到的批次上界；仅作内存态，不落盘。 */
+interface InboxBatchProbe {
+  maxUnreadSeqAtSend?: number | null;
 }
 
 export class MissionDaemon {
@@ -395,13 +411,19 @@ export class MissionDaemon {
           pendingExitEvidence: undefined,
           statusEpoch: 0,
           isLeftover: false,
+          leftoverRequiresUnread: false,
+          leftoverBatchMaxSeq: null,
           enterRetryCount: 0,
           unreadCount: 0,
+          unreadMaxSeq: null,
           unreadSince: null,
           stuckWarned: false,
           hasDeliveredBriefNotice: false,
           isDelivering: false,
           unverifiedRetryAfter: 0,
+          unverifiedBatchMaxSeq: null,
+          confirmedRedeliveryAfter: 0,
+          confirmedBatchMaxSeq: null,
           lastRecordedStatus: lastStatus?.state,
           lastRecordedStatusMsg: lastStatus?.msg,
           lastStatusEventAt: 0,
@@ -524,15 +546,40 @@ export class MissionDaemon {
     for (const member of this.members.values()) {
       if (member.left) {
         member.unreadCount = 0;
+        member.unreadMaxSeq = null;
         member.unreadSince = null;
+        this.clearUnverifiedBackoff(member);
+        this.clearConfirmedRedelivery(member);
         continue;
       }
       const projection = projectInbox(events, member.handle, member.joinedSeq);
       const prevUnread = member.unreadCount;
       member.unreadCount = projection.unread.length;
+      member.unreadMaxSeq = projection.unread.length
+        ? projection.unread[projection.unread.length - 1].seq
+        : null;
 
+      // 数量增加是“新增未读”的快捷信号；同数量替换则必须通过
+      // 批次 seq / currentWatermark 判定（例如“读 A、收 B”同批到达）。
       if (member.unreadCount > prevUnread) {
-        member.unverifiedRetryAfter = 0;
+        this.clearUnverifiedBackoff(member);
+      }
+
+      if (member.unverifiedBatchMaxSeq !== null) {
+        const batchRead = projection.currentWatermark >= member.unverifiedBatchMaxSeq;
+        const hasNewerUnread = projection.unread.some(
+          (msg) => msg.seq > member.unverifiedBatchMaxSeq!
+        );
+        if (batchRead || hasNewerUnread) {
+          this.clearUnverifiedBackoff(member);
+        }
+      }
+
+      if (
+        member.confirmedBatchMaxSeq !== null &&
+        projection.currentWatermark >= member.confirmedBatchMaxSeq
+      ) {
+        this.clearConfirmedRedelivery(member);
       }
 
       if (member.unreadCount > 0) {
@@ -540,10 +587,12 @@ export class MissionDaemon {
           member.unreadSince = now;
         }
       } else {
-        // §7.4: 成员 msg read 清空积压后取消等待中的尝试
+        // §7.4: 成员 msg read 清空积压后取消等待中的尝试；连续未读适用的
+        // confirmed 重投间隔也随之结束，下一条新消息可以立即提醒。
         member.unreadSince = null;
         this.clearLeftoverState(member);
         member.stuckWarned = false;
+        this.clearConfirmedRedelivery(member);
       }
     }
 
@@ -619,7 +668,7 @@ export class MissionDaemon {
     member.rexStatus = record.state;
     if (record.state === 'idle' || record.state === 'done') {
       member.hasSeenIdle = true;
-      member.unverifiedRetryAfter = 0;
+      this.clearUnverifiedBackoff(member);
     }
     member.lastOutputTime = this.clock.now();
     this.maybeRecordMemberStatus(member, record.state, record.msg, 'rex_event');
@@ -640,7 +689,10 @@ export class MissionDaemon {
     this.updateMissionState(events);
   }
 
-  private buildDeliveryContext(member: MemberTrackState): DeliveryContext {
+  private buildDeliveryContext(
+    member: MemberTrackState,
+    options: { requireUnread?: boolean; batchProbe?: InboxBatchProbe } = {}
+  ): DeliveryContext {
     return {
       session: this.sessionLabel,
       blockId: member.blockId,
@@ -649,6 +701,23 @@ export class MissionDaemon {
       rex: this.rex,
       clock: this.clock,
       composerRows: member.composerRows,
+      requireUnread: options.requireUnread === true,
+      getUnreadCount: () => {
+        const events = readEvents(this.context.eventsPath);
+        // member_left 是 left 的唯一提交点；若它在 capture 期间先于 daemon
+        // 状态刷新落盘，sendText 前的最后一次读取也必须把该成员视为不可投递。
+        if (events.some((ev) => ev.type === 'member_left' && ev.handle === member.handle)) {
+          if (options.batchProbe) options.batchProbe.maxUnreadSeqAtSend = null;
+          return 0;
+        }
+        const projection = projectInbox(events, member.handle, member.joinedSeq);
+        if (options.batchProbe) {
+          options.batchProbe.maxUnreadSeqAtSend = projection.unread.length
+            ? projection.unread[projection.unread.length - 1].seq
+            : null;
+        }
+        return projection.unread.length;
+      },
     };
   }
 
@@ -656,6 +725,8 @@ export class MissionDaemon {
     member.isLeftover = false;
     member.enterRetryCount = 0;
     member.leftoverNoticeText = undefined;
+    member.leftoverRequiresUnread = false;
+    member.leftoverBatchMaxSeq = null;
   }
 
   private hasCommittedMemberLeft(handle: string): boolean {
@@ -675,6 +746,61 @@ export class MissionDaemon {
         member.pendingExitEvidence ||
         this.hasCommittedMemberLeft(member.handle)
     );
+  }
+
+  private clearUnverifiedBackoff(member: MemberTrackState): void {
+    member.unverifiedRetryAfter = 0;
+    member.unverifiedBatchMaxSeq = null;
+  }
+
+  private clearConfirmedRedelivery(member: MemberTrackState): void {
+    member.confirmedRedeliveryAfter = 0;
+    member.confirmedBatchMaxSeq = null;
+  }
+
+  /**
+   * 用事件 seq 与已读水位判断某个已尝试投递的未读批次是否仍适用冷却。
+   * 数量快照不足以区分“读 A、收 B”的同数量替换；读取失败时保守保留冷却。
+   */
+  private inspectDeliveryBatch(
+    member: MemberTrackState,
+    batchMaxSeq: number | null
+  ): { batchRead: boolean; hasNewerUnread: boolean } {
+    if (batchMaxSeq === null) {
+      return { batchRead: false, hasNewerUnread: false };
+    }
+    try {
+      const events = readEvents(this.context.eventsPath);
+      const projection = projectInbox(events, member.handle, member.joinedSeq);
+      return {
+        batchRead: projection.currentWatermark >= batchMaxSeq,
+        hasNewerUnread: projection.unread.some((msg) => msg.seq > batchMaxSeq),
+      };
+    } catch {
+      return { batchRead: false, hasNewerUnread: false };
+    }
+  }
+
+  private applyConfirmedRedelivery(member: MemberTrackState, batchMaxSeq: number | null): void {
+    const batch = this.inspectDeliveryBatch(member, batchMaxSeq);
+    if (batch.batchRead) {
+      this.clearConfirmedRedelivery(member);
+      return;
+    }
+    member.confirmedRedeliveryAfter = this.clock.now() + REDELIVERY_INTERVAL;
+    member.confirmedBatchMaxSeq = batchMaxSeq;
+  }
+
+  private applyUnverifiedBackoff(member: MemberTrackState, batchMaxSeq: number | null): void {
+    const batch = this.inspectDeliveryBatch(member, batchMaxSeq);
+    // 本批已被读，或确认窗口内已有更新批次到达：结果虽是 unverified，
+    // 也不能把旧批次/旧快照的 120s backoff 套到新消息上。
+    if (batch.batchRead || batch.hasNewerUnread) {
+      this.clearUnverifiedBackoff(member);
+      return;
+    }
+    member.unverifiedRetryAfter = this.clock.now() + REDELIVERY_BACKOFF;
+    member.unverifiedBatchMaxSeq = batchMaxSeq;
   }
 
   private async checkAndDeliver(): Promise<void> {
@@ -738,8 +864,16 @@ export class MissionDaemon {
         member.stuckWarned = true;
       }
 
-      // 只有在 ready 且未处于 unverified 退避冷却期内才投递文本
-      if (readiness !== 'ready' || now < member.unverifiedRetryAfter) {
+      const isUnreadNotice = !needsBrief && needsUnread;
+
+      // 只有在 ready 且未处于冷却期内才投递文本：
+      // - unverified 使用 REDELIVERY_BACKOFF；
+      // - confirmed 的未读 notice 在未读仍未清时使用 REDELIVERY_INTERVAL。
+      if (
+        readiness !== 'ready' ||
+        now < member.unverifiedRetryAfter ||
+        (isUnreadNotice && now < member.confirmedRedeliveryAfter)
+      ) {
         continue;
       }
 
@@ -748,8 +882,14 @@ export class MissionDaemon {
         ? `[crew] you are @${member.handle} in mission ${this.missionId} - run: crew brief`
         : `[crew] ${member.unreadCount} new messages - run: crew msg read`;
 
+      const batchProbe: InboxBatchProbe = {};
       member.isDelivering = true;
-      void this.runDeliveryTask(member, noticeText, this.buildDeliveryContext(member));
+      void this.runDeliveryTask(
+        member,
+        noticeText,
+        this.buildDeliveryContext(member, { requireUnread: isUnreadNotice, batchProbe }),
+        batchProbe
+      );
     }
   }
 
@@ -758,7 +898,12 @@ export class MissionDaemon {
       const res = await retryLeftoverEnter(member.leftoverNoticeText!, ctx);
       if (this.stopped || this.shouldDiscardDeliveryOutcome(member)) return;
       if (res.result === 'confirmed') {
+        const requiresUnread = member.leftoverRequiresUnread;
+        const batchMaxSeq = member.leftoverBatchMaxSeq;
         this.clearLeftoverState(member);
+        if (requiresUnread) {
+          this.applyConfirmedRedelivery(member, batchMaxSeq);
+        }
         this.recordDelivery(member.handle, 'confirmed');
       } else {
         member.enterRetryCount++;
@@ -775,30 +920,45 @@ export class MissionDaemon {
   private async runDeliveryTask(
     member: MemberTrackState,
     noticeText: string,
-    ctx: DeliveryContext
+    ctx: DeliveryContext,
+    batchProbe?: InboxBatchProbe
   ): Promise<void> {
+    const fallbackBatchMaxSeq = ctx.requireUnread ? member.unreadMaxSeq : null;
+    const deliveryBatchMaxSeq = () =>
+      ctx.requireUnread ? (batchProbe?.maxUnreadSeqAtSend ?? fallbackBatchMaxSeq) : null;
     try {
       const res = await executeDelivery(noticeText, ctx);
       if (this.stopped || this.shouldDiscardDeliveryOutcome(member)) return;
 
+      if (res.result === 'aborted') {
+        // sendText 前重读发现未读已经清零：这不是一次投递结果，不写 delivery、不进退避。
+        return;
+      }
+
       if (res.result === 'confirmed') {
         member.hasDeliveredBriefNotice = true;
         this.clearLeftoverState(member);
+        if (ctx.requireUnread) {
+          this.applyConfirmedRedelivery(member, deliveryBatchMaxSeq());
+        }
         this.recordDelivery(member.handle, 'confirmed');
       } else if (res.result === 'unsubmitted') {
         member.hasDeliveredBriefNotice = true;
         member.isLeftover = true;
         member.enterRetryCount = 1;
         member.leftoverNoticeText = noticeText;
+        member.leftoverRequiresUnread = ctx.requireUnread === true;
+        member.leftoverBatchMaxSeq = deliveryBatchMaxSeq();
         this.recordDelivery(member.handle, 'unsubmitted');
       } else {
-        // unverified: 保留积压，等下一次 idle 事件或 30s 退避
-        member.unverifiedRetryAfter = this.clock.now() + 30000;
+        // unverified: 保留积压；但若确认窗口内批次已被读或已有更新批次，
+        // applyUnverifiedBackoff 会按 seq/水位放弃本次 120s backoff。
+        this.applyUnverifiedBackoff(member, deliveryBatchMaxSeq());
         this.recordDelivery(member.handle, 'unverified');
       }
     } catch (err: any) {
       if (!this.stopped && !this.shouldDiscardDeliveryOutcome(member)) {
-        member.unverifiedRetryAfter = this.clock.now() + 30000;
+        this.applyUnverifiedBackoff(member, deliveryBatchMaxSeq());
         this.recordDelivery(member.handle, 'unverified', err?.message || String(err));
       }
     } finally {

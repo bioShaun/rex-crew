@@ -3,6 +3,8 @@ import type { Clock } from './clock.js';
 import { checkNoticeResidual } from './readiness.js';
 
 export type DeliveryResult = 'confirmed' | 'unsubmitted' | 'unverified';
+/** executeDelivery 内部结果；aborted 只表示 sendText 前放弃，不是可写入日志的投递状态。 */
+export type DeliveryExecutionResult = DeliveryResult | 'aborted';
 
 export interface DeliveryContext {
   session: string;
@@ -14,6 +16,13 @@ export interface DeliveryContext {
   composerRows?: number;
   submitDelay?: number;
   confirmWindow?: number;
+  /**
+   * 未读 notice 才设置为 true；brief notice 不依赖 inbox 是否有未读。
+   * getUnreadCount 由 daemon 注入，executeDelivery 只在 sendText 前调用一次，
+   * 避免 capture 期间成员自己已经 msg read 后仍敲入过期 notice。
+   */
+  requireUnread?: boolean;
+  getUnreadCount?: () => number | Promise<number>;
 }
 
 export interface BlockStatusDetail {
@@ -50,7 +59,7 @@ export async function getBlockStatusDetail(
 export async function executeDelivery(
   noticeText: string,
   ctx: DeliveryContext
-): Promise<{ result: DeliveryResult; enterRetried: boolean }> {
+): Promise<{ result: DeliveryExecutionResult; enterRetried: boolean }> {
   const composerRows = ctx.composerRows ?? 3;
   const submitDelay = ctx.submitDelay ?? 300;
   const confirmWindow = ctx.confirmWindow ?? 1500;
@@ -58,14 +67,27 @@ export async function executeDelivery(
   // 1. 记录投递前快照
   const preCapture = await ctx.rex.capture(ctx.session, ctx.blockId, { trim: true });
 
-  // 2. 发送一行 ASCII 文本
+  // 2. 对未读 notice，在 sendText 前最后重读一次 inbox。capture 可能耗时，
+  //    这期间成员自己执行 msg read 后，旧 notice 必须放弃；这不是可取消投递，
+  //    一旦 sendText 发出就不再尝试撤回。
+  if (ctx.requireUnread) {
+    if (!ctx.getUnreadCount) {
+      throw new Error('executeDelivery requires getUnreadCount when requireUnread is true');
+    }
+    const unreadCount = await ctx.getUnreadCount();
+    if (unreadCount <= 0) {
+      return { result: 'aborted', enterRetried: false };
+    }
+  }
+
+  // 3. 发送一行 ASCII 文本
   await ctx.rex.sendText(ctx.session, ctx.blockId, noticeText);
 
-  // 3. 等待 SUBMIT_DELAY 再发送 enter
+  // 4. 等待 SUBMIT_DELAY 再发送 enter
   await ctx.clock.sleep(submitDelay);
   await ctx.rex.sendKey(ctx.session, ctx.blockId, 'enter');
 
-  // 4. 在 CONFIRM_WINDOW 内收集证据
+  // 5. 在 CONFIRM_WINDOW 内收集证据
   // 定期轮询检查是否已 confirmed
   const startTime = ctx.clock.now();
   let lastHasResidual: boolean | undefined;
