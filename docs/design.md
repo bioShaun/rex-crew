@@ -1,6 +1,6 @@
 # crew：基于 Rex 的多 agent 协作控制台 — 设计文档
 
-版本 v0.1 · 2026-11-12 · 状态：待实现
+版本 v0.1 · 2026-11-12 · 状态：已实现，持续修正
 参考：[Runner](https://github.com/yicheng47/runner)（本地浅克隆 `/project/tmp/ref/runner`，重点 `docs/tech/mission-message-delivery.md`、`docs/guide/concepts/{missions,roles,crews}.md`）；现有人工协议 `/public/scripts/tc-skills/skills/rex-pair/SKILL.md`。
 原型：`prototype/tui-proto.tsx`（一次性代码，见 §9.4）。
 
@@ -333,7 +333,7 @@ focus Rex.app client 的选择顺序是：显式 `REX_CLIENT_ID`；根据 `REX_S
 ## 11. 技术栈与代码结构
 
 - **Bun 1.4 + TypeScript + Ink 8.0.0 + React 19.3.1**，精确锁定版本。`bunfig.toml` 设 `minimumReleaseAge = 604800`（7 天）。
-- 发布：`bun build --compile --external react-devtools-core`。Ink 会可选地 import devtools，不加 external 打包会失败（§13 F5）。
+- 发布：`bun run build`（`scripts/build.ts` 调用 `bun build --compile` 并 stub `react-devtools-core`）。Ink 会可选地 import devtools，直接打包且无 stub 会失败（§13 F5）。
 
 ```
 src/core/      events.ts（追加/尾随/seq）inbox.ts（投影、已读水位）address.ts config.ts（role/crew/runtime 加载与校验）mission.ts

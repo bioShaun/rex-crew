@@ -238,7 +238,7 @@ export class CliRexAdapter implements RexAdapter {
     }
   }
 
-  async capture(session: string, blockId?: string, options?: { trim?: boolean; lines?: number }): Promise<string> {
+  async capture(session: string, blockId?: string, options?: { trim?: boolean }): Promise<string> {
     const args = ['capture', '-s', session];
     if (blockId) {
       args.push('-b', blockId);

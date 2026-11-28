@@ -96,7 +96,7 @@ Rex 安全边界：只创建、操作、kill 你自己创建的 session（标签
 
 ```text
 任务：实现 design.md §12 M5。
-单二进制：bun build --compile --external react-devtools-core，产物放 dist/（已被 git 忽略）。
+单二进制：`bun run build`（内部为 `bun build --compile` + `react-devtools-core` stub），产物放 dist/（已被 git 忽略）。
 用编译产物在干净 PATH 下重跑 M3 真机冒烟（安全边界与 cwd 规则同 M2）。
 ```
 
@@ -127,7 +127,7 @@ Rex 安全边界：只创建、操作、kill 你自己创建的 session（标签
 - **devin 的 dangerous 模式**：任何真机冒烟都只在 `/project/tmp/crew-smoke/` 下的新目录里跑，提示词限定为极短任务。worker 在真实项目里拉起 pair 属于越界。
 - **Rex 是共享资源**：worker 和你用的是同一个 Rex server，Rex.app 里会出现它创建的 session。约定标签前缀 `crew-`/`crew-spike-`，验收时清点。
 - **Q1 决定 M3 的走向**：如果 pi 不上报 `program_status`，planner 的空闲判断只能靠"输出安静"兜底，投递会更慢、更容易判错。M2 的 spike 结论出来后先看一眼，必要时调整 M3 工单（例如先做 hook 方案，或者把默认 planner 换成会上报状态的 runtime）。
-- **Bun 的坑**：flock 没有现成 API（M1 spike）；`bun build` 打包 ink 需要 `--external react-devtools-core`；Bun 的 `os.tmpdir()` 默认是 `/tmp`，必须靠 TMPDIR 覆盖。
+- **Bun 的坑**：flock 没有现成 API（M1 spike）；`bun build` 打包 ink 需要 stub `react-devtools-core`；Bun 的 `os.tmpdir()` 默认是 `/tmp`，必须靠 TMPDIR 覆盖。
 - **不要让 worker 在原型上扩展**：原型的状态管理全在一个组件里，只适合演示；M4 要按 `src/tui/` 重新拆分。
 - **设计文档的修改权在你**：worker 只能在报告里提偏离和疑问，由你决定改文档还是改实现，防止契约悄悄漂移。
 - **上下文**：每个里程碑派一个新 worker，不要让同一个 worker 连做多个里程碑。返工可以复用同一个 worker。

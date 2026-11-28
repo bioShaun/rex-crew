@@ -29,7 +29,16 @@ export function checkNoticeResidual(
   const bottomLines = lines.slice(-composerRows);
   const bottomSection = bottomLines.join('\n');
 
-  return bottomSection.includes(noticeText) || (noticeText.startsWith('[crew]') && bottomSection.includes('[crew]'));
+  if (bottomSection.includes(noticeText)) {
+    return true;
+  }
+
+  // Terminal UIs may soft-wrap the notice inside the composer. Treat whitespace
+  // introduced by wrapping as insignificant, but do not treat any unrelated
+  // `[crew]` draft as our residual notice.
+  const compactBottom = bottomSection.replace(/\s+/g, '');
+  const compactNotice = noticeText.replace(/\s+/g, '');
+  return compactNotice.length > 0 && compactBottom.includes(compactNotice);
 }
 
 /**

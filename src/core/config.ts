@@ -146,8 +146,6 @@ export function findDefaultsDir(options?: { defaultsDir?: string }): string | un
     path.resolve(import.meta.dir, '../../defaults'),
     path.resolve(path.dirname(process.execPath), '../defaults'),
     path.resolve(path.dirname(process.execPath), 'defaults'),
-    path.resolve(process.cwd(), 'defaults'),
-    '/project/glx/agent/crew-pair-cli/defaults',
   ];
   for (const c of candidates) {
     try {
@@ -187,21 +185,30 @@ export function loadConfig(options?: {
       runtime: 'pi',
       args: ['--model', 'tcuni/gpt-6.1-terra'],
       prompt: 'planner.md',
-      promptContent: '你是这个 crew 的 Planner，负责把人的目标变成可验收的轮次，并对最终交付负责。',
+      promptContent: `你是这个 crew 的 Planner，负责把人的目标变成可验收的轮次，并对最终交付负责。
+- 先读 \`crew brief\` 和目标原文；在 \`artifacts/plan.md\` 写下 Goal（人的原话）、Non-goals、Decided、Acceptance、Rounds、Open questions。
+- 每轮写 \`artifacts/<轮次>/contract.md\`：单一可衡量的目标、Scope（edit / create / readonly / forbidden）、验收命令与预期输出、report 路径。然后 \`crew msg post --to executor\` 发一行，指向 contract 路径。
+- executor 回报后做独立验收：记录基线、核对 scope（readonly 文件按 SHA256）、亲自重跑验收命令、检查红灯证据。通知和状态都不算证据。
+- 业务口径不清或需要扩大范围时，用 \`crew ask\` 给人选项和你的建议，然后结束本轮。
+- 只有你验收通过后，才向人发完成消息（广播）。`,
     });
     bundle.roles.set('executor', {
       name: 'Executor',
       handle: 'executor',
       runtime: 'devin',
-      args: ['--permission-mode', 'dangerous', '--model', 'swe-2'],
+      args: ['--permission-mode', 'dangerous', '--model', 'swe-2', '--respect-workspace-trust', 'false'],
       prompt: 'executor.md',
-      promptContent: '你是这个 crew 的 Executor，只在 contract 规定的范围内实施。',
+      promptContent: `你是这个 crew 的 Executor，只在 contract 规定的范围内实施。
+- 开工前核对 contract 里的 plan 版本和 Scope；与 plan 冲突时停下，\`crew msg post --to planner\` 说明冲突。
+- 行为变更先只写测试并运行，保留因缺少目标行为而失败的红灯，再实现并保存绿灯。
+- 完成或阻塞时，把 report 写到 contract 指定的路径（改动、命令、cwd、退出码、证据路径、未完成项），然后 \`crew msg post --to planner --report <路径>\` 发一条结果并结束本轮。
+- 需要越界、接口缺失或口径不清时，停下并报告，不自行扩权；不提交、不推送，除非 contract 明确授权。`,
     });
     bundle.crews.set('pair', {
       name: 'pair',
       description: 'Planner 规划与独立验收，Executor 在工单范围内实施',
       conventions: 'pair.md',
-      conventionsContent: '这个 crew 是 Planner 与 Executor 的两人循环。',
+      conventionsContent: '这个 crew 是 Planner 与 Executor 的两人循环。crew 消息是协调和验收的记录。Planner 派单，Executor 实施并回报，Planner 独立验收；不通过就收窄下一轮。同一时间同一 cwd 只有一个写入者：Executor 实施期间 Planner 只读。所有改动留在工作区，除非目标明确授权 git 操作。人的消息优先：收到后先回复人，再继续。重活按本机 slot 规则提交，临时文件不放 `/tmp`。',
       slot: [
         { role: 'planner' },
         { role: 'executor' },

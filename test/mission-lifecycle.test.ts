@@ -190,4 +190,56 @@ describe('Mission Lifecycle (§10, §12 M2)', () => {
     const focusCalls = fakeRex.calls.filter((c) => c.method === 'focus');
     expect(focusCalls.length).toBeGreaterThan(0);
   });
+
+  test('startMission uses cwd config and stores runtime delivery capabilities in initial roster', async () => {
+    const configDir = path.join(testRoot, '.crew', 'config');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(configDir, 'runtimes.toml'),
+      '[pi]\ncommand = "bash"\ncomposer_rows = 7\nqueues_input_mid_turn = true\n'
+    );
+
+    const res = await startMission(
+      {
+        title: 'Capability Roster',
+        crewName: 'pair',
+        goal: 'Test capability snapshot',
+        cwd: testRoot,
+        crewHome,
+      },
+      fakeRex
+    );
+
+    const roster = JSON.parse(fs.readFileSync(res.context.rosterPath, 'utf-8'));
+    const planner = roster.members.find((m: any) => m.handle === 'planner');
+    expect(planner.composer_rows).toBe(7);
+    expect(planner.queues_input_mid_turn).toBe(true);
+  });
+
+
+  test('startMission cleans up the Rex session if a later block fails to start', async () => {
+    const originalRunBlock = fakeRex.runBlock.bind(fakeRex);
+    fakeRex.runBlock = async (session: string, options: any) => {
+      if (options.label === 'executor') {
+        throw new Error('simulated executor start failure');
+      }
+      return originalRunBlock(session, options);
+    };
+
+    await expect(
+      startMission(
+        {
+          title: 'Rollback Mission',
+          crewName: 'pair',
+          goal: 'Test rollback',
+          cwd: testRoot,
+          crewHome,
+        },
+        fakeRex
+      )
+    ).rejects.toThrow('simulated executor start failure');
+
+    expect((await fakeRex.listSessions()).length).toBe(0);
+  });
+
 });

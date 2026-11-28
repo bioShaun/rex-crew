@@ -191,11 +191,19 @@ export function MissionApp({
     const leftEventHandles = new Set<string>();
     const latestDelivery = new Map<string, Delivery>();
     const latestStatus = new Map<string, { state?: RunState; msg?: string }>();
+    const deliveryFromEventState = (state: unknown): Delivery => {
+      if (state === 'confirmed') return 'idle';
+      if (state === 'unverified') return 'confirming';
+      if (state === 'unsubmitted' || state === 'held_draft' || state === 'stuck' || state === 'queued_busy') {
+        return state;
+      }
+      return 'idle';
+    };
     for (const e of events) {
       if (e.type === 'member_left' && e.handle) {
         leftEventHandles.add(e.handle);
       } else if (e.type === 'delivery' && e.handle) {
-        latestDelivery.set(e.handle, e.state as Delivery);
+        latestDelivery.set(e.handle, deliveryFromEventState(e.state));
       } else if (e.type === 'member_status' && e.handle) {
         const cur = latestStatus.get(e.handle) || {};
         if (e.state) cur.state = e.state as RunState;

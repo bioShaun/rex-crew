@@ -1,6 +1,6 @@
 import type { MissionState } from '../daemon/status.js';
 
-export type RunState = 'starting' | 'working' | 'done' | 'idle' | 'needs_you' | 'stopped' | 'unknown';
+export type RunState = 'starting' | 'working' | 'done' | 'idle' | 'needs_you' | 'failed' | 'stopped' | 'unknown';
 export type Delivery = 'idle' | 'queued_busy' | 'confirming' | 'unsubmitted' | 'held_draft' | 'stuck';
 
 export const BELL_STATES: ReadonlySet<MissionState> = new Set([
@@ -41,6 +41,7 @@ export const STATE_COLOR: Record<RunState, string> = {
   done: 'green',
   idle: 'green',
   needs_you: 'magenta',
+  failed: 'red',
   stopped: 'gray',
   unknown: 'gray',
 };

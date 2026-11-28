@@ -203,7 +203,7 @@ export class FakeRexAdapter implements RexAdapter {
     return {};
   }
 
-  async capture(sessionName: string, blockId?: string, options?: { trim?: boolean; lines?: number }): Promise<string> {
+  async capture(sessionName: string, blockId?: string, options?: { trim?: boolean }): Promise<string> {
     this.calls.push({ method: 'capture', args: { session: sessionName, blockId, options } });
     const session = this.findSession(sessionName);
     if (!session) return '';
@@ -361,10 +361,10 @@ export class FakeRexAdapter implements RexAdapter {
 
   emitSessionEvent(sessionName: string, event: any): void {
     const session = this.findSession(sessionName);
-    const keys = [sessionName];
+    const keys = new Set<string>([sessionName]);
     if (session) {
-      keys.push(session.sessionId);
-      keys.push(session.label);
+      keys.add(session.sessionId);
+      keys.add(session.label);
     }
     for (const key of keys) {
       const listeners = this.eventListeners.get(key);

@@ -49,14 +49,23 @@ function useMeasuredMap(): {
 
 function parseAddress(text: string, handles: string[]) {
   const to: string[] = [];
+  const unknown: string[] = [];
   let rest = text.trimStart();
   for (;;) {
-    const m = rest.match(/^@([a-z0-9][a-z0-9_-]*)[,:]?\s*/);
-    if (!m || !handles.includes(m[1])) break;
-    to.push(m[1]);
+    const m = rest.match(/^@([a-z0-9][a-z0-9_-]*)[,:]?(?:\s+|$)/);
+    if (!m) break;
+    if (handles.includes(m[1])) {
+      if (!to.includes(m[1])) to.push(m[1]);
+    } else if (!unknown.includes(m[1])) {
+      unknown.push(m[1]);
+    }
     rest = rest.slice(m[0].length);
   }
-  return { to, body: rest };
+  return { to, unknown, body: rest };
+}
+
+function formatMissionStateLabel(state: string): string {
+  return state.replace(/_/g, ' ').toUpperCase();
 }
 
 function computeState(members: Member[], feed: FeedItem[]): string {
@@ -160,7 +169,10 @@ export function App({
 
   const activeMembers = useMemo(() => members.filter((m) => !m.left), [members]);
   const handles = useMemo(() => activeMembers.map((m) => m.handle), [activeMembers]);
-  const state = useMemo(() => computeState(members, feed), [members, feed]);
+  const state = useMemo(
+    () => (missionState ? formatMissionStateLabel(missionState) : computeState(members, feed)),
+    [missionState, members, feed]
+  );
 
   const viewRef = useRef(null);
   const contentRef = useRef(null);
@@ -276,9 +288,16 @@ export function App({
 
   const submit = (overrideText?: string) => {
     const raw = (overrideText !== undefined ? overrideText : text).trim();
-    setText('');
-    setCur(0);
-    if (!raw) return;
+    if (!raw) {
+      setText('');
+      setCur(0);
+      return;
+    }
+
+    const clearComposer = () => {
+      setText('');
+      setCur(0);
+    };
 
     // Check /a command
     const ansMatch = raw.match(/^\/a\s+(\d+)\s*(.*)$/);
@@ -293,6 +312,7 @@ export function App({
       const note = ansMatch[2]?.trim() || undefined;
       const answered = choice + (note ? `（${note}）` : '');
 
+      clearComposer();
       setFeed((fs) => [
         ...fs.map((f) => (f.id === q.id ? { ...f, answered } : f)),
         {
@@ -317,8 +337,12 @@ export function App({
       return;
     }
 
-    // Normal message
-    const { to, body } = parseAddress(raw, handles);
+    // Normal message. Unknown leading handles must not silently turn into a broadcast.
+    const { to, unknown, body } = parseAddress(raw, handles);
+    if (unknown.length > 0) {
+      flash(`Unknown handle: ${unknown.map((h) => '@' + h).join(', ')}`);
+      return;
+    }
     const messageBody = body.length > 0 ? body : raw;
     const newItem: FeedItem = {
       id: feedIdCounter++,
@@ -328,6 +352,7 @@ export function App({
       to,
       body: messageBody,
     };
+    clearComposer();
     setFeed((fs) => [...fs, newItem]);
 
     if (onSend) {
@@ -577,7 +602,15 @@ export function App({
   const leftWidth = Math.max(30, columns - rolesWidth);
   const feedH = Math.max(3, rows - 1 - 3 - 1);
   const stateColor =
-    state === 'NEEDS YOU' ? 'magenta' : state === 'WORKING' ? 'yellow' : 'green';
+    state === 'NEEDS YOU'
+      ? 'magenta'
+      : state === 'FAILED'
+        ? 'red'
+        : state === 'WORKING'
+          ? 'yellow'
+          : state === 'ENDED'
+            ? 'gray'
+            : 'green';
 
   // 鼠标交互事件监听（handler 保持最新引用，避免每次渲染重建订阅）
   const mouseHandlerRef = useRef<(ev: TuiMouseEvent) => void>(() => {});

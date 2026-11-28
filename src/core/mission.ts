@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   loadConfig,
   validateCrew,
@@ -15,7 +16,7 @@ import {
   type QuestionEvent,
   type AnswerEvent,
 } from './events.js';
-import type { RexAdapter } from '../rex/adapter.js';
+import type { RexAdapter, NewSessionResult } from '../rex/adapter.js';
 
 export class CrewCliError extends Error {
   constructor(
@@ -115,6 +116,39 @@ export function allocateUniqueMissionId(title: string | undefined, crewHome: str
   throw new Error(`Unable to allocate unique mission id for "${base}"`);
 }
 
+
+function ensureCrewHomeGitExcluded(cwd: string, crewHome: string): void {
+  try {
+    const rootRes = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf-8' });
+    if (rootRes.status !== 0) return;
+    const repoRoot = rootRes.stdout.trim();
+    if (!repoRoot) return;
+
+    const rel = path.relative(repoRoot, crewHome);
+    if (!rel || rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return;
+
+    const gitDirRes = spawnSync('git', ['-C', cwd, 'rev-parse', '--git-dir'], { encoding: 'utf-8' });
+    if (gitDirRes.status !== 0) return;
+    const gitDirRaw = gitDirRes.stdout.trim();
+    if (!gitDirRaw) return;
+    const gitDir = path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(repoRoot, gitDirRaw);
+    const infoDir = path.join(gitDir, 'info');
+    const excludePath = path.join(infoDir, 'exclude');
+    const relPosix = rel.split(path.sep).join('/');
+    const pattern = relPosix + '/';
+    const ignoreRes = spawnSync('git', ['-C', cwd, 'check-ignore', '-q', relPosix], { encoding: 'utf-8' });
+    if (ignoreRes.status === 0) return;
+
+    fs.mkdirSync(infoDir, { recursive: true });
+    const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf-8') : '';
+    if (!existing.split(/\r?\n/).includes(pattern)) {
+      fs.appendFileSync(excludePath, (existing && !existing.endsWith('\n') ? '\n' : '') + pattern + '\n');
+    }
+  } catch {
+    // Git metadata is a convenience integration; mission creation must not depend on it.
+  }
+}
+
 export function createMissionDir(options: {
   id?: string;
   title: string;
@@ -124,17 +158,22 @@ export function createMissionDir(options: {
   crewHome?: string;
   rexSessionId?: string;
   skipMemberJoinedEvents?: boolean;
+  resolvedCrew?: ResolvedCrew;
 }): MissionContext {
   const cwd = options.cwd || process.cwd();
   const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
-  const resolvedCrew = validateCrew(options.crewName);
+  const resolvedCrew = options.resolvedCrew || validateCrew(options.crewName, loadConfig({ cwd }));
   const id = options.id || allocateUniqueMissionId(options.title, crewHome);
   const missionDir = path.join(crewHome, 'missions', id);
+  if (options.id && fs.existsSync(missionDir)) {
+    throw new Error(`Mission directory already exists for id "${id}": ${missionDir}`);
+  }
 
   const membersDir = path.join(missionDir, 'members');
   const artifactsDir = path.join(missionDir, 'artifacts');
   fs.mkdirSync(membersDir, { recursive: true });
   fs.mkdirSync(artifactsDir, { recursive: true });
+  ensureCrewHomeGitExcluded(cwd, crewHome);
 
   const eventsPath = path.join(missionDir, 'events.ndjson');
   const rosterPath = path.join(missionDir, 'roster.json');
@@ -308,7 +347,7 @@ export async function startMission(
   const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
 
   // 1. 校验 crew
-  const resolvedCrew = validateCrew(options.crewName);
+  const resolvedCrew = validateCrew(options.crewName, loadConfig({ cwd }));
 
   // 2. 建目录，写 mission.json、goal.md、各成员 brief.md
   const context = createMissionDir({
@@ -319,80 +358,96 @@ export async function startMission(
     cwd,
     crewHome,
     skipMemberJoinedEvents: true,
+    resolvedCrew,
   });
   const id = context.id;
   const sessionLabel = `crew-${id}`;
 
-  // 3. rex new crew-<id> --window console -c <cwd> -- crew tui <id>
-  const sessionRes = await rex.newSession(sessionLabel, {
-    window: 'console',
-    cwd,
-    env: {
-      CREW_HOME: crewHome,
-      CREW_MISSION: id,
-      PATH: process.env.PATH || '',
-    },
-    command: ['crew', 'tui', id],
-  });
+  let sessionRes: NewSessionResult | undefined;
+  let sessionStarted = false;
+  try {
+    // 3. rex new crew-<id> --window console -c <cwd> -- crew tui <id>
+    sessionRes = await rex.newSession(sessionLabel, {
+      window: 'console',
+      cwd,
+      env: {
+        CREW_HOME: crewHome,
+        CREW_MISSION: id,
+        PATH: process.env.PATH || '',
+      },
+      command: ['crew', 'tui', id],
+    });
+    sessionStarted = true;
 
-  // 4. rex run -s <session> --label crewd --focus=false -- crew daemon <id>
-  await rex.runBlock(sessionLabel, {
-    label: 'crewd',
-    focus: false,
-    cwd,
-    env: {
-      CREW_HOME: crewHome,
-      CREW_MISSION: id,
-      PATH: process.env.PATH || '',
-    },
-    command: ['crew', 'daemon', id],
-  });
-
-  // 5. 对每个 slot 执行 rex run -s <session> --label <handle> --focus=false -c <cwd> -- env CREW_...=... <command> <args...>
-  const rosterMembers: any[] = [];
-  for (const m of resolvedCrew.members) {
-    const env = buildMemberBlockEnv(crewHome, id, m.handle);
-
-    const blockRes = await rex.runBlock(sessionLabel, {
-      label: m.handle,
+    // 4. rex run -s <session> --label crewd --focus=false -- crew daemon <id>
+    await rex.runBlock(sessionLabel, {
+      label: 'crewd',
       focus: false,
       cwd,
-      env,
-      command: [m.command, ...m.args],
+      env: {
+        CREW_HOME: crewHome,
+        CREW_MISSION: id,
+        PATH: process.env.PATH || '',
+      },
+      command: ['crew', 'daemon', id],
     });
 
-    const joinedEvent = appendEvent(context.eventsPath, {
-      type: 'member_joined',
-      handle: m.handle,
-      role: m.role,
-      runtime: m.runtime,
-      block_id: blockRes.blockId,
-    });
+    // 5. 对每个 slot 执行 rex run -s <session> --label <handle> --focus=false -c <cwd> -- env CREW_...=... <command> <args...>
+    const rosterMembers: any[] = [];
+    for (const m of resolvedCrew.members) {
+      const env = buildMemberBlockEnv(crewHome, id, m.handle);
 
-    rosterMembers.push({
-      handle: m.handle,
-      role: m.role,
-      runtime: m.runtime,
-      command: m.command,
-      args: m.args,
-      block_id: blockRes.blockId,
-      window_id: blockRes.windowId || '',
-      joined_seq: joinedEvent.seq,
-    });
+      const blockRes = await rex.runBlock(sessionLabel, {
+        label: m.handle,
+        focus: false,
+        cwd,
+        env,
+        command: [m.command, ...m.args],
+      });
+
+      const joinedEvent = appendEvent(context.eventsPath, {
+        type: 'member_joined',
+        handle: m.handle,
+        role: m.role,
+        runtime: m.runtime,
+        block_id: blockRes.blockId,
+      });
+
+      rosterMembers.push({
+        handle: m.handle,
+        role: m.role,
+        runtime: m.runtime,
+        command: m.command,
+        args: m.args,
+        block_id: blockRes.blockId,
+        window_id: blockRes.windowId || '',
+        joined_seq: joinedEvent.seq,
+        composer_rows: m.composerRows,
+        queues_input_mid_turn: m.queuesInputMidTurn,
+      });
+    }
+
+    // 更新 roster.json
+    writeRosterAtomic(context.rosterPath, { members: rosterMembers });
+
+    // 更新 mission.json 中的 rex_session_id
+    const missionJson = JSON.parse(fs.readFileSync(context.missionJsonPath, 'utf-8'));
+    missionJson.rex_session_id = sessionRes.sessionId;
+    fs.writeFileSync(context.missionJsonPath, JSON.stringify(missionJson, null, 2));
+
+  } catch (err) {
+    if (sessionStarted) {
+      try {
+        await rex.killSession(sessionLabel);
+      } catch {}
+    }
+    throw err;
   }
-
-  // 更新 roster.json
-  writeRosterAtomic(context.rosterPath, { members: rosterMembers });
-
-  // 更新 mission.json 中的 rex_session_id
-  const missionJson = JSON.parse(fs.readFileSync(context.missionJsonPath, 'utf-8'));
-  missionJson.rex_session_id = sessionRes.sessionId;
-  fs.writeFileSync(context.missionJsonPath, JSON.stringify(missionJson, null, 2));
 
   return {
     context,
     sessionLabel,
-    sessionId: sessionRes.sessionId,
+    sessionId: sessionRes!.sessionId,
   };
 }
 

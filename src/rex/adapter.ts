@@ -71,7 +71,7 @@ export interface RexAdapter {
 
   callBlock(session: string, blockId: string, method: string, params?: any): Promise<any>;
 
-  capture(session: string, blockId?: string, options?: { trim?: boolean; lines?: number }): Promise<string>;
+  capture(session: string, blockId?: string, options?: { trim?: boolean }): Promise<string>;
 
   sendText(session: string, blockId: string | undefined, text: string): Promise<void>;
 

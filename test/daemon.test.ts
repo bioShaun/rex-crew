@@ -1116,4 +1116,29 @@ describe('Daemon投递与状态机制 (design.md §7, §12 M3)', () => {
       ).toBe('ended');
     });
   });
+
+  describe('审计回归: notice 残留识别', () => {
+    test('底部输入框里的无关 [crew] 草稿不算上一条 notice 残留', () => {
+      const notice = '[crew] 2 new messages - run: crew msg read';
+      const screen = [
+        'previous output',
+        '> [crew] 这是人正在输入的无关草稿',
+        '',
+        '',
+      ].join('\n');
+      expect(checkNoticeResidual(screen, notice, 3)).toBe(false);
+    });
+
+    test('notice 在终端软换行后仍能识别为残留', () => {
+      const notice = '[crew] 2 new messages - run: crew msg read';
+      const screen = [
+        'previous output',
+        '> [crew] 2 new messages - run: crew',
+        ' msg read',
+        '',
+      ].join('\n');
+      expect(checkNoticeResidual(screen, notice, 3)).toBe(true);
+    });
+  });
+
 });

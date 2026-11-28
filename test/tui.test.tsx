@@ -1226,4 +1226,37 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
       expect(frame).toContain('[1] 确认');
     });
   });
+
+  describe('15. 审计回归: mission_state 标题与未知 handle', () => {
+    it('标题栏优先展示 daemon 写入的 mission_state', () => {
+      const { lastFrame } = render(
+        <App
+          title="测试 mission_state"
+          initialMembers={testMembers}
+          initialFeed={[]}
+          missionState="failed"
+        />
+      );
+      expect(lastFrame() || '').toContain('FAILED');
+    });
+
+    it('composer 输入未知开头 @handle 时拒绝发送且不静默广播', async () => {
+      const onSend = mock((_to: string[], _body: string) => {});
+      const { stdin, lastFrame } = render(
+        <App
+          title="测试未知 handle"
+          initialMembers={testMembers}
+          initialFeed={[]}
+          onSend={onSend}
+        />
+      );
+
+      stdin.write('@ghost hello\r');
+      await tick();
+
+      expect(onSend).not.toHaveBeenCalled();
+      expect(lastFrame() || '').toContain('Unknown handle: @ghost');
+    });
+  });
+
 });

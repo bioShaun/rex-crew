@@ -288,6 +288,24 @@ describe('FakeRexAdapter (M2 Rex Adapter Layer)', () => {
   });
 });
 
+
+  test('setBlockProgramStatus 对同一订阅只触发一次事件', async () => {
+    const fake = new FakeRexAdapter();
+    const res = await fake.newSession('crew-event-dedupe', {
+      window: 'console',
+      command: ['bash'],
+    });
+    let count = 0;
+    const sub = fake.subscribeEvents('crew-event-dedupe', () => {
+      count++;
+    });
+
+    fake.setBlockProgramStatus(res.blockId, { state: 'idle' });
+    sub.unsubscribe();
+
+    expect(count).toBe(1);
+  });
+
 describe('CliRexAdapter command construction and validation', () => {
   test('formatFocusClientArgs 构造正确的 session.select 参数', () => {
     expect(
@@ -377,4 +395,5 @@ describe('CliRexAdapter command construction and validation', () => {
       'gpt-6.1',
     ]);
   });
+
 });

@@ -97,6 +97,7 @@ export class MissionDaemon {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.context.missionJsonPath, 'utf-8'));
       if (parsed.sessionLabel) session = parsed.sessionLabel;
+      else if (parsed.rex_session_id) session = parsed.rex_session_id;
       else if (parsed.rexSessionId) session = parsed.rexSessionId;
     } catch {}
     this.sessionLabel = session;
@@ -493,6 +494,8 @@ export class MissionDaemon {
       } else {
         member.enterRetryCount++;
       }
+    } catch {
+      member.enterRetryCount++;
     } finally {
       member.isDelivering = false;
     }
@@ -520,7 +523,11 @@ export class MissionDaemon {
       } else {
         // unverified: 保留积压，等下一次 idle 事件或 30s 退避
         member.unverifiedRetryAfter = this.clock.now() + 30000;
+        this.recordDelivery(member.handle, 'unverified');
       }
+    } catch (err: any) {
+      member.unverifiedRetryAfter = this.clock.now() + 30000;
+      this.recordDelivery(member.handle, 'unverified', err?.message || String(err));
     } finally {
       member.isDelivering = false;
     }

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   createMissionDir,
   findMission,
@@ -336,4 +337,45 @@ describe('mission.ts (§5 Mission Directory Layout & Lifecycle)', () => {
       );
     });
   });
+
+  describe('审计回归: mission 目录保护', () => {
+    it('显式 id 已存在时拒绝覆盖原 mission', () => {
+      const crewHome = path.join(TEST_DIR, '.crew-conflict');
+      const opts = {
+        id: 'fixed-mission-id',
+        title: 'Original',
+        crewName: 'pair',
+        goal: 'Original goal',
+        crewHome,
+        cwd: TEST_DIR,
+      };
+      createMissionDir(opts);
+      expect(() => createMissionDir({ ...opts, goal: 'Overwritten goal' })).toThrow(/already exists/);
+
+      const missionDir = path.join(crewHome, 'missions', 'fixed-mission-id');
+      expect(fs.readFileSync(path.join(missionDir, 'goal.md'), 'utf-8')).toBe('Original goal');
+    });
+  });
+
+
+  describe('审计回归: git exclude', () => {
+    it('在 git 工作区创建 mission 时把 crewHome 写入 .git/info/exclude', () => {
+      const repoDir = path.join(TEST_DIR, 'repo-with-crew');
+      fs.mkdirSync(repoDir, { recursive: true });
+      const init = spawnSync('git', ['init', '-q'], { cwd: repoDir, encoding: 'utf-8' });
+      expect(init.status).toBe(0);
+
+      createMissionDir({
+        id: 'git-exclude-test',
+        title: 'Git Exclude',
+        crewName: 'pair',
+        goal: 'Test git exclude',
+        cwd: repoDir,
+      });
+
+      const exclude = fs.readFileSync(path.join(repoDir, '.git', 'info', 'exclude'), 'utf-8');
+      expect(exclude.split(/\r?\n/)).toContain('.crew/');
+    });
+  });
+
 });
