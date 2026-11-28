@@ -624,6 +624,56 @@ elapsed_ms=2056
 Error: interrupted
 ```
 
+### B7 效率测量（2026-11-28）
+
+对应 review-decisions #12（daemon 每 tick 全量扫描）、#13（确认期间反复整屏 capture）、#14（`appendEvent` 全量读求 seq）的“先测量”批次。结论先行：**默认 pair（2 成员）在约 5 万条事件下单 tick median ≈ 41-43ms，低于 50ms 阈值，#12/#14 按预定触发条件关闭，不做优化**；#13 的字符串处理成本可忽略，capture 体积成本在 Rex 侧（F15），本仓库无授权优化项。
+
+**方法与环境。** 测量脚本 `scripts/bench-b7.ts`（永久 artifact，结果可复现）：
+
+```console
+$ slot cpu -- bun scripts/bench-b7.ts --out .tmp-test/b7-bench --events 50000 --seed 42 --ticks 60
+```
+
+- 环境：Bun 1.4.2，AMD Ryzen 9 7950X，Linux x86_64，项目盘为本地 NVMe ext4（非 `/data_0` NFS）。
+- 合成日志：50000 行 / 12296943 字节（平均 245.9 B/行），seed=42 确定性生成；组成约 75% message（body 60-300 字符）、8% member_status、5% delivery、6% inbox_read、各 2% question/answer/mission_state；末尾保证两成员各有未读定向消息（有积压但成员 `working`，稳态 tick 不写新事件、不投递）。
+- tick 测量：`startMission` + FakeRex/FakeClock 搭真实 mission 布局，成员状态 `working`；预热至连续两 tick 日志行数不变后，对 `(daemon as any).tick()` 测 wall time。`gap` 为相邻两次测量间真实间隔：gap=0 为背靠背（上一 tick 的 GC 压力计入下一 tick，偏悲观上界）；gap=30ms 更接近生产形态（生产 tick 间隔 500ms）。原始样本与汇总：`.tmp-test/b7-bench/b7-results.json` / `b7-results.md`；合成日志：`events-50k.ndjson`。
+- 样本量：readEvents/projectInbox 各 20 次（预热 3）；appendEvent 每档 60 条（预热 2）；tick 每场景 60 次；checkNoticeResidual/spawn 各 200 次（预热 10）。
+
+**测量数据（ms）。**
+
+| 测量项 | median | mean | p95 | min | max | n |
+|---|---|---|---|---|---|---|
+| readEvents 1k 行 | 0.41 | 0.42 | 0.60 | 0.37 | 0.60 | 20 |
+| readEvents 10k 行 | 3.06 | 3.41 | 5.69 | 2.84 | 5.69 | 20 |
+| readEvents 50k 行 | 15.65 | 16.47 | 22.53 | 14.15 | 22.53 | 20 |
+| projectInbox 50k 行（每成员每次） | 1.59-2.16 | — | — | — | — | 20 |
+| appendEvent 单条 @1k 行 | 0.14 | 0.13 | 0.26 | 0.06 | 0.29 | 60 |
+| appendEvent 单条 @10k 行 | 0.57 | 0.82 | 1.74 | 0.52 | 1.80 | 60 |
+| appendEvent 单条 @50k 行 | 3.39 | 4.52 | 9.69 | 2.95 | 10.44 | 60 |
+| appendEvent 批量 60 条 @50k 行 | — | 271.1（合计） | — | — | — | 1 |
+| **daemon tick pair（2 成员）gap=0** | **40.95** | 41.00 | 47.27 | 35.34 | 50.20 | 60 |
+| **daemon tick pair（2 成员）gap=30** | **42.85** | 42.93 | 48.40 | 38.60 | 50.86 | 60 |
+| daemon tick quad（4 成员）gap=0 | 45.96 | 45.87 | 51.41 | 39.74 | 55.35 | 60 |
+| daemon tick quad（4 成员）gap=30 | 47.56 | 47.73 | 54.19 | 41.52 | 58.07 | 60 |
+| checkNoticeResidual（202513B capture） | 0.06 | 0.06 | 0.10 | 0.06 | 0.11 | 200 |
+| spawnSync(`/bin/true`) 底价 | 0.39 | 0.41 | 0.51 | 0.33 | 0.67 | 200 |
+
+另一次独立全量运行（n=30/场景，gap=0）pair tick median 38.74ms / 42.05ms，与上表一致。
+
+**分析。**
+
+- tick 成本分解（pair @50k）：每 tick 两次全量 `readEvents`（`tick()` 一次 + `refreshBlockStatuses()` 内一次）≈ 2 × 15.7ms = 31.4ms，约占 measured tick 的 76%；每成员 `projectInbox` ≈ 1.6-2.2ms；其余为 roster 读取与成员/事件扫描。成本随事件数线性（1k→50k：0.41→15.65ms）。
+- 成员数边际成本 ≈ 每成员 2-3ms/tick（pair→quad median 差约 5ms），readEvents 部分与成员数无关。
+- 生产环境每 tick 每成员还有一次 `spawnSync block call program_status`（进程启动底价 0.39ms，真实 rex 调用另含 server 往返），与扫描成本叠加且随成员数线性；这是既有架构开销（#15/D10 已加 10s timeout，不做异步改造），不属于 #12 扫描成本。即便按 pair 2 成员各加数 ms 估算，稳态 CPU 占比仍约十分之一。
+- appendEvent 成本来自锁内整文件读入 + decode + split（只对尾部少数行 JSON.parse），50k 行时单条 median 3.39ms：对 `crew msg post` 等人工/成员操作是可接受的写延迟，且事件写入频率远低于 tick 频率。
+- #13 capture：F15 实测 `--trim` 不裁剪（2000 行输出 → 184014 字节）。daemon 侧字符串处理（`checkNoticeResidual` 底部 3 行扫描）单次仅 0.06ms，确认窗口（1500ms/100ms ≈ 15 次 capture）合计约 1ms，相对每次 capture 的 spawn + 184KB 传输成本可忽略；体积与传输成本在 Rex 侧，本仓库无授权优化项（#13 原建议“推动 Rex 提供尾部 N 行 capture”已在否决清单中归为外部依赖）。
+
+**结论。**
+
+- #12/#14：默认 pair 配置、约 5 万条事件（12.3MB 日志，极端大小）下 tick median 41-43ms，低于 50ms 阈值；按 review-decisions 触发条件**直接关闭，不做优化**（不做 watermark cache、不做 signature 跳过、不改 appendEvent 尾部扫描）。
+- #13：daemon 字符串成本可忽略，capture 体积属 Rex 外部依赖，无本仓库改动。
+- 复查触发条件：事件日志经常性超过约 5 万行、默认成员数明显增加、或部署硬件明显慢于测量机时，应按同一脚本复测；届时只允许 review-decisions 预授权的最小优化（appendEvent 锁内尾部反向扫描并保持 malformed tail 修复语义；daemon 复用 signature 跳过无变化 tick）。
+
 ## 14. 与 rex-pair 的关系
 
 | rex-pair 条目 | 在 crew 里 |
