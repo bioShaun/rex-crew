@@ -404,11 +404,199 @@ test/          与 src 对应；用 bun test
 | F8 | Bun 1.4 原生内置 `Bun.TOML.parse` 支持 table 与 array of tables，无需第三方 npm 依赖 | 已核实（M1） |
 | F9 | `pi --model tcuni/gpt-6.1-terra` 在本机加载 extension 时已核实上报 Rex `program_status`（idle/working/done）；需通过 env 注入 `TCUNI_API_KEY`。devin 亦核实上报（idle/done，且回车需 SUBMIT_DELAY ≥ 300ms） | 已核实（M2 spike） |
 | F10 | `rex new` 与 `rex run` JSON 输出格式已核实，环境变量注入采用标准 `rex run ... -- env KEY=VAL ... <cmd>` | 已核实（M2 spike） |
-| F11 | console block 退出后（Ctrl+C），Rex session 是否保留、`crewd` 与成员 block 是否继续运行并照常投递 | **待核实**（真机冒烟，需要拉起 agent，按重活提交） |
+| F11 | console block（非 keep-open）Ctrl+C 后退出并关闭；session、`crewd`、成员 block 继续存在，成员仍能收到 daemon notice（真实 crewd + scripted OSC runtime 验证） | 已核实（B0 2026-11-28） |
+| F12 | 非 keep-open terminal 程序退出后，通常 `child_exited` 后 `block_closed`；`block ls` 不再列出，对该 block 调用 `process`/`program_status` 退出 3 并报 `block target ... not found` | 已核实（B0 2026-11-28） |
+| F13 | 非 keep-open 但“快速失败”会保留 block：立即 `exit 7` 或命令不存在时 block 仍在，`process` 返回 `last_exit`，`program_status` 为 `{"records":[]}`；延迟失败则 block 关闭 | 已核实（B0 2026-11-28） |
+| F14 | `--keep-open` terminal 程序退出后 block 保留；`process.last_exit` 非 null。OSC 7501 生命周期：`working`/`blocked` 在退出后移除，`idle`/`done`/`error` 在保留 block 中仍可读出 | 已核实（B0 2026-11-28） |
+| F15 | `rex capture --trim` 仍返回全部 screen+scrollback；2000 行约 80 列输出实测 4001 行、184014 字节，且与未加 `--trim` 字节数相同 | 已核实（B0 2026-11-28） |
+| F16 | `rex events -s S --json` 在 session destroyed 后不自动退出：已收到 `session_destroyed`，2.056s 后进程仍运行；调用方必须自己终止/重订阅 | 已核实（B0 2026-11-28） |
 | Q1 | 默认 pair 的 **pi**（Rex 对 Pi 不支持 hook）是否上报 Rex `program_status`？ | **已解决**（见 F9） |
 | Q2 | `rex focus -s <session> <block>` 能否让正在看其他 session 的 Rex.app 切过来？可能需要 `-C <client>` | **待核实**（M4 人工，待 Rex.app 实测并截图） |
 | Q3 | Rex.app 中输入法的候选框是否跟随 `useCursor` 的位置 | **待核实**（M4 人工，待 Rex.app 实测并截图） |
 | Q4 | 各 runtime 输入框占底部几行（`composer_rows`），以及回车被吞的概率 | **已解决**（M3 真机：pi 输入框占底部 1~2 行；devin 带边框占底部 3 行，默认 `composer_rows=3` 正确覆盖；在 `SUBMIT_DELAY=300ms` 下回车被吞概率为 0%） |
+
+### B0 探针原始记录（2026-11-28）
+
+以下输出均从当次 probe 原样摘录；长 JSON 只保留与该结论直接相关的完整返回或错误。探针使用 Rex `0.0.1795115904-g25f7f8` / api revision 19。
+
+**F11 console 退出后 mission 其他部分继续运行。** 用真实 `crew daemon` / `crew tui` 与两个 scripted OSC 7501 fake runtime 启动 mission：
+
+```console
+$ crew mission start --crew pair --title b0-console-exit --goal 'probe console exit delivery' --cwd /project/tmp/crew-smoke/20261128-123435-b0-f11 --json
+[exit 0]
+{
+  "context": {
+    "id": "20261128-1234-b0-console-exit",
+    "title": "b0-console-exit",
+    "cwd": "/project/tmp/crew-smoke/20261128-123435-b0-f11",
+    "missionDir": "/project/tmp/crew-smoke/20261128-123435-b0-f11/.crew/missions/20261128-1234-b0-console-exit",
+    "eventsPath": "/project/tmp/crew-smoke/20261128-123435-b0-f11/.crew/missions/20261128-1234-b0-console-exit/events.ndjson",
+    "rosterPath": "/project/tmp/crew-smoke/20261128-123435-b0-f11/.crew/missions/20261128-1234-b0-console-exit/roster.json",
+    "missionJsonPath": "/project/tmp/crew-smoke/20261128-123435-b0-f11/.crew/missions/20261128-1234-b0-console-exit/mission.json",
+    "goalPath": "/project/tmp/crew-smoke/20261128-123435-b0-f11/.crew/missions/20261128-1234-b0-console-exit/goal.md",
+    "daemonLockPath": "/project/tmp/crew-smoke/20261128-123435-b0-f11/.crew/missions/20261128-1234-b0-console-exit/daemon.lock",
+    "membersDir": "/project/tmp/crew-smoke/20261128-123435-b0-f11/.crew/missions/20261128-1234-b0-console-exit/members",
+    "artifactsDir": "/project/tmp/crew-smoke/20261128-123435-b0-f11/.crew/missions/20261128-1234-b0-console-exit/artifacts"
+  },
+  "sessionLabel": "crew-20261128-1234-b0-console-exit",
+  "sessionId": "session:01a2206f-028d-706b-9339-6c8afafd55d5"
+}
+```
+
+console Ctrl+C 前 `rex block ls` 含 `shell`（console window 内）、`crewd`、`planner`、`executor` 四个 block；Ctrl+C 后同一命令只剩：
+
+```json
+{
+  "blocks": [
+    {
+      "block_id": "block:01a2206f-02a1-73cd-b3f0-6faeb48e3358",
+      "label": "crewd",
+      "creator_name": "com.superlogical.terminal",
+      "flavor": "com.superlogical.terminal.shell",
+      "host_id": "aad2863f-ad61-4a89-ac60-28190be83eea",
+      "placement": "placed",
+      "window_id": "window:01a2206f-02a2-75b1-bfc8-a07c69a86bf5"
+    },
+    {
+      "block_id": "block:01a2206f-02b5-7733-92e6-89331ce907f7",
+      "label": "planner",
+      "creator_name": "com.superlogical.terminal",
+      "flavor": "com.superlogical.terminal.shell",
+      "host_id": "aad2863f-ad61-4a89-ac60-28190be83eea",
+      "placement": "placed",
+      "window_id": "window:01a2206f-02b6-7d48-b9a6-8808b5843e4c"
+    },
+    {
+      "block_id": "block:01a2206f-02cd-70c4-8147-02c2a0cbfb0c",
+      "label": "executor",
+      "creator_name": "com.superlogical.terminal",
+      "flavor": "com.superlogical.terminal.shell",
+      "host_id": "aad2863f-ad61-4a89-ac60-28190be83eea",
+      "placement": "placed",
+      "window_id": "window:01a2206f-02ce-78db-be90-d17c564c03bc"
+    }
+  ]
+}
+```
+
+console block 的 `process` 调用变为：
+
+```console
+$ rex block call -s session:01a2206f-028d-706b-9339-6c8afafd55d5 -b block:01a2206f-028d-711b-891d-f206ebadf9f1 process
+[exit 3]
+Error: block target "block:01a2206f-028d-711b-891d-f206ebadf9f1" not found
+```
+
+`crewd` 仍运行：
+
+```json
+{"last_exit":null,"child":{"pid":2613268,"user_id":1000,"user":"tcuni-claw","name":"crew","path":"/project/glx/agent/crew-pair-cli/dist/crew","invoked_path":"/home/tcuni-claw/.local/bin/crew","argv0":"crew","cwd":"/project/tmp/crew-smoke/20261128-123435-b0-f11"},"foreground":{"pid":2613268,"user_id":1000,"user":"tcuni-claw","name":"crew","path":"/project/glx/agent/crew-pair-cli/dist/crew","invoked_path":"/home/tcuni-claw/.local/bin/crew","argv0":"crew","cwd":"/project/tmp/crew-smoke/20261128-123435-b0-f11"},"home":"/home/tcuni-claw"}
+```
+
+console 退出后投递仍发生：
+
+```console
+$ env -C /project/tmp/crew-smoke/20261128-123435-b0-f11 crew msg post --to planner 'probe after console exit'
+[exit 0]
+[#10] @human -> @planner: probe after console exit
+```
+
+scripted planner 的输入日志：
+
+```text
+[crew] you are @planner in mission 20261128-1234-b0-console-exit - run: crew brief
+[crew] 1 new messages - run: crew msg read
+```
+
+对应事件尾段：
+
+```json
+{"seq":10,"ts":"2026-11-28T04:34:38.110Z","type":"message","from":"human","to":["planner"],"body":"probe after console exit"}
+{"seq":11,"ts":"2026-11-28T04:34:38.502Z","type":"inbox_read","from":"planner","up_to":10}
+```
+
+**F12/F13 进程退出与 block 存续。** 非 keep-open 的成功退出 block 消失：
+
+```console
+$ rex block call -s session:01a2206a-bfb1-7df3-aedc-2b7c209cc9de -b block:01a2206a-c15e-7ac8-9652-f44f4ddc6030 process
+[exit 3]
+Error: block target "block:01a2206a-c15e-7ac8-9652-f44f4ddc6030" not found
+```
+
+延迟 1s 后 `exit 7` 的非 keep-open block 也消失，事件顺序为：
+
+```json
+{"type":"block_event","payload":{"block_id":"block:01a2206b-de6b-7222-a081-3b3d8ef4a63a","creator_name":"com.superlogical.terminal","name":"child_exited","payload":{"exit_code":7,"error":"exit status 7"}}}
+{"type":"block_closed","payload":{"block_id":"block:01a2206b-de6b-7222-a081-3b3d8ef4a63a"}}
+```
+
+但立即 `exit 7` 的非 keep-open block 会保留，`process` 与 `program_status` 为：
+
+```json
+{"last_exit":{"exit_code":7,"error":"exit status 7"},"home":"/home/tcuni-claw"}
+```
+
+```json
+{"records":[]}
+```
+
+命令不存在（`exit status 127`）同样保留 block：
+
+```json
+{"last_exit":{"exit_code":127,"error":"exit status 127"},"home":"/home/tcuni-claw"}
+```
+
+**F14 keep-open 与 OSC 7501 生命周期。** keep-open 下 `working` 进程退出后：
+
+```json
+{"last_exit":{"exit_code":0},"home":"/home/tcuni-claw"}
+```
+
+```json
+{"records":[]}
+```
+
+`done` 进程退出后仍可读：
+
+```json
+{"records":[{"state":"done","app":"b0probe","effective_app":"b0probe","updated_at":"2026-11-28T12:29:56.935393407+08:00","owner":{"pid":2556100,"name":"dash"}}]}
+```
+
+`idle` 与 `error` 也保留；`blocked` 与 `working` 被移除。对应事件示例：
+
+```json
+{"type":"block_event","payload":{"block_id":"block:01a2206a-c12a-7c42-a10b-398222166e4f","creator_name":"com.superlogical.terminal","name":"program_status_removed","payload":{"ids":[""],"reason":"child_exited"}}}
+{"type":"block_event","payload":{"block_id":"block:01a2206a-c12a-7c42-a10b-398222166e4f","creator_name":"com.superlogical.terminal","name":"child_exited","payload":{"exit_code":0}}}
+```
+
+**F15 capture 体积。** 2000 行约 80 列输出后：
+
+```console
+$ rex capture -s session:01a2206a-bfb1-7df3-aedc-2b7c209cc9de -b block:01a2206a-ccd7-775f-adc7-9b4a8c61cbfa --trim | wc -c -l
+  4001 184014 /project/glx/agent/crew-pair-cli/.tmp-test/b0-rex-probe/capture-trim.txt
+$ rex capture -s session:01a2206a-bfb1-7df3-aedc-2b7c209cc9de -b block:01a2206a-ccd7-775f-adc7-9b4a8c61cbfa | wc -c -l
+  4001 184014 /project/glx/agent/crew-pair-cli/.tmp-test/b0-rex-probe/capture-full.txt
+```
+
+**F16 events 流在 session 销毁后不退出。** probe 记录：
+
+```text
+observed=still-running
+wait_exit=130
+elapsed_ms=2056
+```
+
+`rex events` 在退出前最后收到：
+
+```json
+{"type":"session_destroyed","payload":{"session_id":"session:01a2206a-bfb1-7df3-aedc-2b7c209cc9de"}}
+```
+
+随后进程仍未退出；probe 用 SIGTERM 结束它，stderr 为：
+
+```text
+Error: interrupted
+```
 
 ## 14. 与 rex-pair 的关系
 
