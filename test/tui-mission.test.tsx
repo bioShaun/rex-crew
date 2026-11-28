@@ -180,6 +180,51 @@ describe('M4 Console TUI 真实 Mission 对接集成测试 (design.md §9, §12)
     unmount();
   });
 
+  it('MissionApp 中带 exit_evidence 的 daemon failed 优先于 stale live idle', async () => {
+    const ctx = createMissionDir({
+      title: 'TUI failed 优先级测试',
+      crewName: 'pair',
+      goal: '验证 stale live idle 不覆盖 daemon failed',
+      crewHome: tmpRoot,
+    });
+
+    const fakeRex = new FakeRexAdapter();
+    const sessionRes = await fakeRex.newSession(`crew-${ctx.id}`, { command: ['sh'] });
+    const roster = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+    roster.members[0].block_id = sessionRes.blockId;
+    fs.writeFileSync(ctx.rosterPath, JSON.stringify(roster, null, 2));
+
+    const { lastFrame, unmount } = render(<MissionApp context={ctx} rex={fakeRex} />);
+    await tick(50);
+
+    // 先收到 Rex live idle；随后 daemon 依据退出证据写 failed。失败态必须优先。
+    fakeRex.setBlockProgramStatus(sessionRes.blockId, {
+      state: 'idle',
+      msg: 'stale live idle',
+      app: 'pi',
+    });
+    await tick(50);
+    expect(lastFrame() || '').toContain('stale live idle');
+
+    appendEvent(ctx.eventsPath, {
+      type: 'member_status',
+      handle: 'planner',
+      state: 'failed',
+      msg: 'Member process exited; evidence=process_last_exit',
+      source: 'poll',
+      exit_evidence: 'process_last_exit',
+      exit_code: 7,
+    });
+    await tick(350);
+
+    const frame = lastFrame() || '';
+    expect(frame).toContain('failed');
+    // Feed 中可以保留历史 live 状态行；关键是 RoleCard 不得再显示 “idle · stale ...”。
+    expect(frame).not.toContain('idle · stale live idle');
+
+    unmount();
+  });
+
   it('CLI crew tui 在任务不存在时返回引用错误退出码 2', async () => {
     const code = await main(['tui', 'non-existent-mission-id-999999']);
     expect(code).toBe(2);

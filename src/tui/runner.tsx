@@ -190,7 +190,7 @@ export function MissionApp({
 
     const leftEventHandles = new Set<string>();
     const latestDelivery = new Map<string, Delivery>();
-    const latestStatus = new Map<string, { state?: RunState; msg?: string }>();
+    const latestStatus = new Map<string, { state?: RunState; msg?: string; exitEvidence?: string }>();
     const deliveryFromEventState = (state: unknown): Delivery => {
       if (state === 'confirmed') return 'idle';
       if (state === 'unverified') return 'confirming';
@@ -208,6 +208,7 @@ export function MissionApp({
         const cur = latestStatus.get(e.handle) || {};
         if (e.state) cur.state = e.state as RunState;
         if (e.msg !== undefined) cur.msg = e.msg;
+        if (typeof e.exit_evidence === 'string') cur.exitEvidence = e.exit_evidence;
         latestStatus.set(e.handle, cur);
       }
     }
@@ -215,21 +216,25 @@ export function MissionApp({
     return baseList.map((rm) => {
       const prev = prevByHandle.get(rm.handle);
       const blockId = rm.block_id || prev?.block || '';
-      const isLeft = rm.left === true || leftEventHandles.has(rm.handle);
+      const isLeft = leftEventHandles.has(rm.handle);
       const proj = isLeft ? null : projectInbox(events, rm.handle, rm.joined_seq || 0);
       const st = latestStatus.get(rm.handle);
-      const currentState: RunState = st?.state || prev?.state || 'idle';
+      const currentState: RunState = st?.state || prev?.state || 'starting';
       const currentMsg = st?.msg !== undefined ? st.msg : (prev?.msg || '');
       const currentDelivery: Delivery = isLeft ? 'idle' : (latestDelivery.get(rm.handle) || prev?.delivery || 'idle');
 
       const live = !isLeft && blockId ? liveStatusRef.current.get(blockId) : undefined;
+      // daemon 带 exit_evidence 的 failed 是最终判定，优先于订阅中残留的
+      // stale live idle/done；普通 live 状态仍用于更及时地展示 runtime 状态。
+      const daemonFailed = st?.state === 'failed' && typeof st?.exitEvidence === 'string';
+      const preferLive = !daemonFailed && live?.state;
       return {
         handle: rm.handle,
         role: rm.role,
         runtime: live?.runtime || rm.runtime,
         block: blockId,
-        state: isLeft ? 'stopped' : (live?.state || currentState),
-        msg: live?.msg !== undefined ? live.msg : currentMsg,
+        state: isLeft ? 'stopped' : (preferLive || currentState),
+        msg: preferLive && live?.msg !== undefined ? live.msg : currentMsg,
         unread: proj ? proj.unread.length : 0,
         delivery: currentDelivery,
         joinedSeq: rm.joined_seq || 0,
@@ -286,10 +291,32 @@ export function MissionApp({
     if (rexSessionId && typeof adapter.subscribeEvents === 'function') {
       try {
         subscription = adapter.subscribeEvents(rexSessionId, (event: any) => {
-          const be = event?.payload?.event;
-          if (be?.type === 'block_event' && be.payload?.name === 'program_status_changed') {
-            const blockId = be.payload.block_id;
-            const rec = be.payload.payload?.record || {};
+          const be = event?.payload?.event ?? event;
+          const eventPayload = be?.payload || {};
+          const eventName = eventPayload.name || be?.name;
+          const blockId = eventPayload.block_id || be?.block_id;
+
+          if (
+            blockId &&
+            ((be?.type === 'block_event' &&
+              (eventName === 'program_status_removed' || eventName === 'child_exited')) ||
+              be?.type === 'block_closed')
+          ) {
+            // live 状态只是即时提示；状态记录被移除、进程退出或 block 关闭后，
+            // 不能再让 stale idle/done 覆盖 daemon 写出的 failed/unknown。
+            liveStatusRef.current.delete(blockId);
+            setMembers((prev) =>
+              prev.map((m) =>
+                m.block === blockId && !m.left && m.state !== 'failed'
+                  ? { ...m, state: 'unknown', msg: '' }
+                  : m
+              )
+            );
+            return;
+          }
+
+          if (be?.type === 'block_event' && eventName === 'program_status_changed') {
+            const rec = eventPayload.payload?.record || {};
             const liveState = rec.state as RunState | undefined;
             const liveMsg = rec.msg as string | undefined;
             const liveRuntime = rec.app as string | undefined;
@@ -300,7 +327,7 @@ export function MissionApp({
             });
             setMembers((prev) =>
               prev.map((m) => {
-                if (m.block === blockId && !m.left) {
+                if (m.block === blockId && !m.left && m.state !== 'failed') {
                   return {
                     ...m,
                     state: liveState || m.state,

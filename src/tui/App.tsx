@@ -68,17 +68,6 @@ function formatMissionStateLabel(state: string): string {
   return state.replace(/_/g, ' ').toUpperCase();
 }
 
-function computeState(members: Member[], feed: FeedItem[]): string {
-  const active = members.filter((m) => !m.left);
-  if (feed.some((f) => f.kind === 'question' && !f.answered) || active.some((m) => m.state === 'needs_you')) {
-    return 'NEEDS YOU';
-  }
-  if (active.some((m) => m.state === 'working' || m.state === 'starting' || m.unread > 0)) {
-    return 'WORKING';
-  }
-  return 'SETTLED';
-}
-
 export function App({
   title = 'crew',
   missionId,
@@ -170,8 +159,8 @@ export function App({
   const activeMembers = useMemo(() => members.filter((m) => !m.left), [members]);
   const handles = useMemo(() => activeMembers.map((m) => m.handle), [activeMembers]);
   const state = useMemo(
-    () => (missionState ? formatMissionStateLabel(missionState) : computeState(members, feed)),
-    [missionState, members, feed]
+    () => (missionState ? formatMissionStateLabel(missionState) : 'STARTING'),
+    [missionState]
   );
 
   const viewRef = useRef(null);
@@ -608,7 +597,7 @@ export function App({
         ? 'red'
         : state === 'WORKING'
           ? 'yellow'
-          : state === 'ENDED'
+          : state === 'STARTING' || state === 'ENDED'
             ? 'gray'
             : 'green';
 

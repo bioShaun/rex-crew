@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { RexAdapter, RexSubscription } from '../rex/adapter.js';
+import type { RexAdapter, RexSubscription, BlockInfo } from '../rex/adapter.js';
 import { CliRexAdapter } from '../rex/cli.js';
 import { type Clock, SystemClock } from './clock.js';
 import { acquireDaemonLock, type DaemonLock } from './lock.js';
@@ -26,6 +26,13 @@ export interface DaemonOptions {
   config?: ConfigBundle;
 }
 
+type ExitEvidence = 'block_missing' | 'process_last_exit' | 'child_exited';
+
+interface PendingExitEvidence {
+  exitCode?: number;
+  error?: string;
+}
+
 interface MemberTrackState {
   handle: string;
   role: string;
@@ -40,6 +47,10 @@ interface MemberTrackState {
   lastOutputTime: number;
   rexStatus?: string;
   isBlockAlive: boolean;
+  failed: boolean;
+  processExited: boolean;
+  pendingExitEvidence?: PendingExitEvidence;
+  statusEpoch: number;
 
   isLeftover: boolean;
   leftoverNoticeText?: string;
@@ -112,8 +123,10 @@ export class MissionDaemon {
     await this.initMembersFromRoster(events);
     this.recomputeInboxUnread(events);
 
-    // 3. 初始查询各成员 Rex program_status 快照
+    // 3. 初始查询各成员 Rex program_status 快照，并立即做一次存活对账；
+    //    keep-open/快速失败留下的 stale idle 不能绕过 process.last_exit 证据。
     await this.refreshBlockStatuses();
+    await this.reconcileBlocks();
 
     // 4. 订阅 Rex events
     if (this.rex.subscribeEvents) {
@@ -131,8 +144,9 @@ export class MissionDaemon {
       });
     } catch {}
 
-    // 定时轮询 (500ms) 驱动投递检查与兜底
+    // 定时轮询 (500ms) 驱动投递检查与兜底；30s reconcile 复核 block/process 存活
     this.scheduleNextTick();
+    this.scheduleNextReconcile();
 
     // 立即执行一次投递判定
     await this.tick();
@@ -171,6 +185,145 @@ export class MissionDaemon {
     }, 500);
   }
 
+  private scheduleNextReconcile(): void {
+    if (this.stopped) return;
+    this.reconcileTimerId = this.clock.setTimeout(() => {
+      this.reconcileTimerId = null;
+      void (async () => {
+        try {
+          if (!this.stopped) {
+            await this.reconcileBlocks();
+          }
+        } catch {
+          // Rex 临时不可达/竞态不判死；下一次 reconcile 再试。
+        } finally {
+          this.scheduleNextReconcile();
+        }
+      })();
+    }, 30000);
+  }
+
+  private normalizeExitDetails(raw: any): PendingExitEvidence {
+    if (!raw || typeof raw !== 'object') return {};
+    const exitCode =
+      typeof raw.exit_code === 'number'
+        ? raw.exit_code
+        : typeof raw.exitCode === 'number'
+          ? raw.exitCode
+          : undefined;
+    return {
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
+    };
+  }
+
+  private markMemberProcessGone(
+    member: MemberTrackState,
+    evidence: ExitEvidence,
+    details: PendingExitEvidence = {}
+  ): void {
+    if (member.left || member.processExited) return;
+
+    member.statusEpoch++;
+    member.processExited = true;
+    member.failed = true;
+    member.isBlockAlive = false;
+    member.rexStatus = 'failed';
+    member.pendingExitEvidence = undefined;
+    this.clearLeftoverState(member);
+
+    const exitParts: string[] = [];
+    if (details.exitCode !== undefined) exitParts.push(`exit_code=${details.exitCode}`);
+    if (details.error) exitParts.push(details.error);
+    const exitSuffix = exitParts.length > 0 ? ` (${exitParts.join(' ')})` : '';
+    const msg =
+      evidence === 'block_missing'
+        ? 'Member block is missing from Rex session'
+        : `Member process exited; evidence=${evidence}${exitSuffix}`;
+
+    this.maybeRecordMemberStatus(member, 'failed', msg, 'poll', {
+      exit_evidence: evidence,
+      ...(details.exitCode !== undefined ? { exit_code: details.exitCode } : {}),
+      ...(details.error ? { error: details.error } : {}),
+    });
+  }
+
+  /**
+   * design §7.1 定时对账：以 listBlocks 为基础，结合 process.last_exit
+   * 与已收到的 child_exited 证据判定进程消失。保守原则：block 存在且没有
+   * 明确退出证据时，即使 program_status 缺失/stale 也绝不能判死。
+   */
+  private async reconcileBlocks(): Promise<void> {
+    if (this.stopped) return;
+
+    let blocks: BlockInfo[];
+    try {
+      blocks = await this.rex.listBlocks(this.sessionLabel);
+    } catch {
+      // listBlocks 失败不是成员退出证据。
+      return;
+    }
+
+    // 先吸收最新 member_left（尤其 remove-role），确保 remove-role 的 left 除外。
+    const events = readEvents(this.context.eventsPath);
+    await this.initMembersFromRoster(events);
+
+    const presentBlockIds = new Set(blocks.map((b) => b.blockId));
+    const candidates = Array.from(this.members.values()).filter(
+      (member) => member.blockId && !member.left && !member.processExited
+    );
+
+    const processByHandle = new Map<string, any>();
+    await Promise.all(
+      candidates.map(async (member) => {
+        if (!presentBlockIds.has(member.blockId) || member.pendingExitEvidence) {
+          return;
+        }
+        try {
+          const processInfo = await this.rex.callBlock(this.sessionLabel, member.blockId, 'process');
+          processByHandle.set(member.handle, processInfo);
+        } catch {
+          // process 查询失败本身也不是退出证据。
+        }
+      })
+    );
+
+    if (this.stopped) return;
+
+    // 判死前再吸收一次 member_left，覆盖 process 查询期间由另一进程完成的
+    // remove-role/kill 交错；第一次读用于 block_missing，第二次读覆盖这段 await 窗口。
+    const eventsBeforeJudgement = readEvents(this.context.eventsPath);
+    await this.initMembersFromRoster(eventsBeforeJudgement);
+
+    let changed = false;
+    for (const member of candidates) {
+      if (member.left || member.processExited) continue;
+      let evidence: ExitEvidence | undefined;
+      let details: PendingExitEvidence = {};
+
+      if (!presentBlockIds.has(member.blockId)) {
+        evidence = 'block_missing';
+      } else if (member.pendingExitEvidence) {
+        evidence = 'child_exited';
+        details = member.pendingExitEvidence;
+      } else {
+        const processInfo = processByHandle.get(member.handle);
+        if (processInfo?.last_exit != null) {
+          evidence = 'process_last_exit';
+          details = this.normalizeExitDetails(processInfo.last_exit);
+        }
+      }
+
+      if (!evidence) continue;
+      this.markMemberProcessGone(member, evidence, details);
+      changed = true;
+    }
+
+    if (changed && !this.stopped) {
+      this.updateMissionState();
+    }
+  }
+
   private async initMembersFromRoster(events: CrewEvent[]): Promise<void> {
     try {
       const rosterRaw = JSON.parse(fs.readFileSync(this.context.rosterPath, 'utf-8'));
@@ -178,9 +331,12 @@ export class MissionDaemon {
       const now = this.clock.now();
 
       const leftHandles = new Set<string>();
+      const latestMemberStatus = new Map<string, CrewEvent>();
       for (const ev of events) {
         if (ev.type === 'member_left' && ev.handle) {
           leftHandles.add(ev.handle);
+        } else if (ev.type === 'member_status' && ev.handle) {
+          latestMemberStatus.set(ev.handle, ev);
         }
       }
 
@@ -189,17 +345,34 @@ export class MissionDaemon {
 
       for (const m of membersList) {
         if (!m.handle) continue;
-        const isLeft = Boolean(m.left || leftHandles.has(m.handle));
+        const isLeft = leftHandles.has(m.handle);
         const cfgRows = this.config.runtimes[m.runtime || '']?.composer_rows;
         const resolvedRows = positiveRows(m.composer_rows) ?? positiveRows(cfgRows) ?? 3;
+        const lastStatus = latestMemberStatus.get(m.handle);
+        // 只有带 exit_evidence 的 failed 才是进程退出失败；普通 runtime
+        // failed 不在重启后粘滞，当前 program_status 快照会重新判定。
+        const hadRecordedProcessExit =
+          lastStatus?.state === 'failed' && typeof lastStatus?.exit_evidence === 'string';
 
         if (this.members.has(m.handle)) {
           const existing = this.members.get(m.handle)!;
           if (!existing.blockId && m.block_id) {
             existing.blockId = m.block_id;
           }
+          if (existing.left !== isLeft) {
+            existing.statusEpoch++;
+          }
           existing.left = isLeft;
-          existing.isBlockAlive = !isLeft && existing.isBlockAlive;
+          existing.failed = existing.failed || hadRecordedProcessExit;
+          existing.processExited = existing.processExited || hadRecordedProcessExit;
+          if (existing.processExited) {
+            existing.isBlockAlive = false;
+            existing.rexStatus = 'failed';
+          } else {
+            existing.isBlockAlive = !isLeft && existing.isBlockAlive;
+          }
+          existing.lastRecordedStatus = lastStatus?.state ?? existing.lastRecordedStatus;
+          existing.lastRecordedStatusMsg = lastStatus?.msg ?? existing.lastRecordedStatusMsg;
           existing.composerRows = resolvedRows;
           continue;
         }
@@ -215,8 +388,12 @@ export class MissionDaemon {
           hasSeenIdle: false,
           startTime: now,
           lastOutputTime: now,
-          rexStatus: undefined,
-          isBlockAlive: !isLeft,
+          rexStatus: hadRecordedProcessExit ? 'failed' : undefined,
+          isBlockAlive: !isLeft && !hadRecordedProcessExit,
+          failed: hadRecordedProcessExit,
+          processExited: hadRecordedProcessExit,
+          pendingExitEvidence: undefined,
+          statusEpoch: 0,
           isLeftover: false,
           enterRetryCount: 0,
           unreadCount: 0,
@@ -225,8 +402,8 @@ export class MissionDaemon {
           hasDeliveredBriefNotice: false,
           isDelivering: false,
           unverifiedRetryAfter: 0,
-          lastRecordedStatus: undefined,
-          lastRecordedStatusMsg: undefined,
+          lastRecordedStatus: lastStatus?.state,
+          lastRecordedStatusMsg: lastStatus?.msg,
           lastStatusEventAt: 0,
         };
         this.members.set(m.handle, state);
@@ -238,9 +415,10 @@ export class MissionDaemon {
     member: MemberTrackState,
     state: string,
     msg: string | undefined,
-    source: 'rex_event' | 'poll'
+    source: 'rex_event' | 'poll',
+    extra?: Record<string, any>
   ): void {
-    if (member.left) return;
+    if (this.stopped || member.left) return;
     if (
       state === member.lastRecordedStatus &&
       (msg ?? '') === (member.lastRecordedStatusMsg ?? '')
@@ -265,6 +443,7 @@ export class MissionDaemon {
       state,
       msg,
       source,
+      ...(extra || {}),
     });
 
     member.lastRecordedStatus = state;
@@ -274,17 +453,41 @@ export class MissionDaemon {
 
   private async refreshBlockStatuses(): Promise<void> {
     const activeMembers = Array.from(this.members.values()).filter(
-      (member) => member.blockId && !member.left
+      (member) => member.blockId && !member.left && !member.processExited && !member.pendingExitEvidence
     );
+    const queryEpochs = activeMembers.map((member) => member.statusEpoch);
     const details = await Promise.all(
       activeMembers.map((member) =>
         getBlockStatusDetail(this.rex, this.sessionLabel, member.blockId)
       )
     );
+    try {
+      await this.initMembersFromRoster(readEvents(this.context.eventsPath));
+    } catch {}
     for (let i = 0; i < activeMembers.length; i++) {
       const member = activeMembers[i];
       const detail = details[i];
-      if (!detail?.state) continue;
+      if (
+        this.stopped ||
+        member.statusEpoch !== queryEpochs[i] ||
+        member.left ||
+        member.processExited ||
+        member.pendingExitEvidence
+      ) {
+        continue;
+      }
+      if (!detail) {
+        // 查询失败（含 Rex 临时错误/目标缺失）时，旧状态只能作为展示用
+        // lastKnown，不得继续参与 readiness/allIdle。这里不使用旧值。
+        member.rexStatus = undefined;
+        continue;
+      }
+      if (!detail.state) {
+        // program_status 查询成功但 records 为空：状态变为未知。
+        // 这不是退出证据（B0/F13/F14），但不能继续沿用 stale idle/working。
+        member.rexStatus = undefined;
+        continue;
+      }
       member.rexStatus = detail.state;
       if (detail.state === 'idle' || detail.state === 'done') {
         member.hasSeenIdle = true;
@@ -357,39 +560,83 @@ export class MissionDaemon {
   }
 
   private handleRexEvent(ev: any): void {
-    // 处理 program_status_changed
-    const blockEv = ev?.payload?.event;
+    // rex events 的 session_event 包装与 probe 中直接导出的 block_event 都接受。
+    const blockEv = ev?.payload?.event ?? ev;
     const evName = blockEv?.payload?.name || blockEv?.name;
-    if (blockEv?.type !== 'block_event' || evName !== 'program_status_changed') {
+    if (blockEv?.type !== 'block_event') {
       return;
     }
+
     const blockId = blockEv.payload?.block_id || blockEv.block_id;
-    const record = blockEv.payload?.payload?.record;
-    if (!blockId || !record?.state) {
+    if (!blockId) {
       return;
     }
-    for (const member of this.members.values()) {
-      if (member.blockId !== blockId) continue;
-      if (member.left) break;
-      member.rexStatus = record.state;
-      if (record.state === 'idle' || record.state === 'done') {
-        member.hasSeenIdle = true;
-        member.unverifiedRetryAfter = 0;
-      }
-      member.lastOutputTime = this.clock.now();
-      this.maybeRecordMemberStatus(member, record.state, record.msg, 'rex_event');
-      void this.checkAndDeliver();
-      this.updateMissionState();
-      break;
+    const member = Array.from(this.members.values()).find((m) => m.blockId === blockId);
+    if (!member || member.left || member.processExited) {
+      return;
     }
+
+    const eventPayload = blockEv.payload?.payload || {};
+
+    if (evName === 'program_status_removed') {
+      // 状态被移除只代表“现在未知”，本身不是进程退出证据。
+      member.statusEpoch++;
+      member.rexStatus = undefined;
+      member.lastOutputTime = this.clock.now();
+      if (eventPayload.reason === 'child_exited') {
+        member.pendingExitEvidence = this.normalizeExitDetails(eventPayload);
+      }
+      this.updateMissionState();
+      return;
+    }
+
+    if (evName === 'child_exited') {
+      // 明确退出证据先记账，最终失败判定由 reconcile 在吸收最新 member_left 后执行。
+      // 但从这一刻起即进入 exit-suspected：stale idle/done 不得继续参与
+      // ready/allIdle，也不得补 enter；只是尚未最终判定 failed。
+      member.statusEpoch++;
+      member.pendingExitEvidence = this.normalizeExitDetails(eventPayload);
+      member.rexStatus = undefined;
+      member.lastOutputTime = this.clock.now();
+      this.updateMissionState();
+      return;
+    }
+
+    if (evName !== 'program_status_changed') {
+      return;
+    }
+
+    member.statusEpoch++;
+    if (member.pendingExitEvidence) {
+      // exit-suspected 期间收到的 stale program_status 不再恢复可用状态。
+      return;
+    }
+
+    const record = eventPayload.record;
+    if (!record?.state) {
+      return;
+    }
+    member.rexStatus = record.state;
+    if (record.state === 'idle' || record.state === 'done') {
+      member.hasSeenIdle = true;
+      member.unverifiedRetryAfter = 0;
+    }
+    member.lastOutputTime = this.clock.now();
+    this.maybeRecordMemberStatus(member, record.state, record.msg, 'rex_event');
+    void this.checkAndDeliver();
+    this.updateMissionState();
   }
 
   private async tick(): Promise<void> {
+    if (this.stopped) return;
     const events = readEvents(this.context.eventsPath);
     await this.initMembersFromRoster(events);
+    if (this.stopped) return;
     this.recomputeInboxUnread(events);
     await this.refreshBlockStatuses();
+    if (this.stopped) return;
     await this.checkAndDeliver();
+    if (this.stopped) return;
     this.updateMissionState(events);
   }
 
@@ -411,11 +658,31 @@ export class MissionDaemon {
     member.leftoverNoticeText = undefined;
   }
 
+  private hasCommittedMemberLeft(handle: string): boolean {
+    try {
+      return readEvents(this.context.eventsPath).some(
+        (ev) => ev.type === 'member_left' && ev.handle === handle
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private shouldDiscardDeliveryOutcome(member: MemberTrackState): boolean {
+    return Boolean(
+      member.left ||
+        member.processExited ||
+        member.pendingExitEvidence ||
+        this.hasCommittedMemberLeft(member.handle)
+    );
+  }
+
   private async checkAndDeliver(): Promise<void> {
+    if (this.stopped) return;
     const now = this.clock.now();
 
     for (const member of this.members.values()) {
-      if (member.left || member.isDelivering) {
+      if (member.left || member.isDelivering || member.processExited || member.pendingExitEvidence) {
         continue;
       }
 
@@ -441,7 +708,9 @@ export class MissionDaemon {
       if (member.isLeftover) {
         // §7.4: 只在 ready 时补回车，且每条 notice 合计最多补 2 次
         if (
-          (member.rexStatus === 'idle' || member.rexStatus === 'done' || !member.rexStatus) &&
+          !member.pendingExitEvidence &&
+          !member.processExited &&
+          (member.rexStatus === 'idle' || member.rexStatus === 'done') &&
           member.enterRetryCount < 2 &&
           member.leftoverNoticeText
         ) {
@@ -487,7 +756,7 @@ export class MissionDaemon {
   private async runLeftoverTask(member: MemberTrackState, ctx: DeliveryContext): Promise<void> {
     try {
       const res = await retryLeftoverEnter(member.leftoverNoticeText!, ctx);
-      if (this.stopped) return;
+      if (this.stopped || this.shouldDiscardDeliveryOutcome(member)) return;
       if (res.result === 'confirmed') {
         this.clearLeftoverState(member);
         this.recordDelivery(member.handle, 'confirmed');
@@ -495,7 +764,9 @@ export class MissionDaemon {
         member.enterRetryCount++;
       }
     } catch {
-      member.enterRetryCount++;
+      if (!this.stopped && !this.shouldDiscardDeliveryOutcome(member)) {
+        member.enterRetryCount++;
+      }
     } finally {
       member.isDelivering = false;
     }
@@ -508,7 +779,7 @@ export class MissionDaemon {
   ): Promise<void> {
     try {
       const res = await executeDelivery(noticeText, ctx);
-      if (this.stopped) return;
+      if (this.stopped || this.shouldDiscardDeliveryOutcome(member)) return;
 
       if (res.result === 'confirmed') {
         member.hasDeliveredBriefNotice = true;
@@ -526,14 +797,17 @@ export class MissionDaemon {
         this.recordDelivery(member.handle, 'unverified');
       }
     } catch (err: any) {
-      member.unverifiedRetryAfter = this.clock.now() + 30000;
-      this.recordDelivery(member.handle, 'unverified', err?.message || String(err));
+      if (!this.stopped && !this.shouldDiscardDeliveryOutcome(member)) {
+        member.unverifiedRetryAfter = this.clock.now() + 30000;
+        this.recordDelivery(member.handle, 'unverified', err?.message || String(err));
+      }
     } finally {
       member.isDelivering = false;
     }
   }
 
   private recordDelivery(handle: string, state: string, reason?: string): void {
+    if (this.stopped) return;
     const prevState = this.lastDeliveryState.get(handle);
     if (prevState === state) {
       return; // §5.2 daemon 只在状态变化时写
@@ -580,20 +854,39 @@ export class MissionDaemon {
     let hasBusyMembers = false;
     let hasFailedMembers = false;
     let hasUnreadMessages = false;
+    let hasMemberNeedsYou = false;
     let anyRunning = false;
     let allIdle = true;
 
     for (const m of this.members.values()) {
+      // left 成员不参与当前 mission 聚合；尤其 transient runtime failed
+      // 不得在所有成员移除后把 ended 卡成 failed。
       if (m.left) continue;
-      if (m.isBlockAlive) {
+      if (m.failed || m.processExited || m.rexStatus === 'failed') {
+        hasFailedMembers = true;
+      }
+
+      if (m.isBlockAlive && !m.processExited) {
         anyRunning = true;
+      }
+      if (m.rexStatus === 'needs_you') {
+        hasMemberNeedsYou = true;
       }
       if (m.rexStatus === 'working') {
         hasBusyMembers = true;
-        allIdle = false;
-      } else if (m.rexStatus === 'failed') {
-        hasFailedMembers = true;
       }
+
+      // D3：只有明确的 idle/done 才算空闲。缺失、未知、needs_you、
+      // working、error 以及进程已退出都不得进入 allIdle/settled。
+      const isIdle =
+        m.isBlockAlive &&
+        !m.processExited &&
+        !m.pendingExitEvidence &&
+        (m.rexStatus === 'idle' || m.rexStatus === 'done');
+      if (!isIdle) {
+        allIdle = false;
+      }
+
       if (m.unreadCount > 0) {
         hasUnreadMessages = true;
         allIdle = false;
@@ -610,7 +903,7 @@ export class MissionDaemon {
 
     const state = computeMissionState({
       hasUnansweredQuestions,
-      hasWaitingApprovals: false,
+      hasWaitingApprovals: hasMemberNeedsYou,
       hasFailedMembers,
       hasBusyMembers,
       hasUnreadMessages,
@@ -619,7 +912,7 @@ export class MissionDaemon {
       now,
     });
 
-    if (state !== this.lastMissionState) {
+    if (state !== this.lastMissionState && !this.stopped) {
       this.lastMissionState = state;
       appendEvent(this.context.eventsPath, {
         type: 'mission_state',

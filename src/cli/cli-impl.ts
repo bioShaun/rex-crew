@@ -13,6 +13,7 @@ import {
   followMissionFeed,
   addRoleToMission,
   removeRoleFromMission,
+  mergeRosterLeftEvents,
 } from '../core/mission.js';
 import type { RexAdapter } from '../rex/adapter.js';
 import { CliRexAdapter } from '../rex/cli.js';
@@ -555,7 +556,10 @@ Options:
     return 1;
   }
 
-  const roster = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+  const roster = mergeRosterLeftEvents(
+    JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8')),
+    readEvents(ctx.eventsPath)
+  );
   const currentHandle = process.env.CREW_HANDLE;
 
   console.log(`Mission: ${ctx.id} (${ctx.title})`);
@@ -675,7 +679,7 @@ Options:
   }
 
   const ctx = findMission({ missionId });
-  const knownHandles = readRosterMembers(ctx.rosterPath)
+  const knownHandles = readRosterMembers(ctx.rosterPath, ctx.eventsPath)
     .filter((m) => !m.left && m.handle)
     .map((m) => m.handle);
 
@@ -901,11 +905,16 @@ Options:
 }
 
 function readRosterMembers(
-  rosterPath: string
+  rosterPath: string,
+  eventsPath?: string
 ): Array<{ handle: string; left?: boolean; joined_seq?: number }> {
   try {
     const roster = JSON.parse(fs.readFileSync(rosterPath, 'utf-8'));
-    return Array.isArray(roster?.members) ? roster.members : [];
+    if (!eventsPath) {
+      return Array.isArray(roster?.members) ? roster.members : [];
+    }
+    const merged = mergeRosterLeftEvents(roster, readEvents(eventsPath));
+    return Array.isArray(merged?.members) ? merged.members : [];
   } catch {
     return [];
   }

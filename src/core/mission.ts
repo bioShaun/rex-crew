@@ -22,6 +22,7 @@ import {
   type CrewBootstrapInput,
 } from './bootstrap.js';
 import type { RexAdapter, NewSessionResult } from '../rex/adapter.js';
+import { formatKillBlockArgs } from '../rex/cli.js';
 
 export class CrewCliError extends Error {
   constructor(
@@ -585,8 +586,11 @@ export async function showMission(
   });
 
   const missionData = JSON.parse(fs.readFileSync(ctx.missionJsonPath, 'utf-8'));
-  const rosterData = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
   const events = readEvents(ctx.eventsPath);
+  const rosterData = mergeRosterLeftEvents(
+    JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8')),
+    events
+  );
 
   let status: 'active' | 'ended' | 'unknown' = 'unknown';
   if (options?.rex) {
@@ -855,6 +859,84 @@ function writeRosterAtomic(rosterPath: string, rosterData: any): void {
   fs.renameSync(tmpRoster, rosterPath);
 }
 
+function latestMemberLeftEvents(events: CrewEvent[]): Map<string, CrewEvent> {
+  const latest = new Map<string, CrewEvent>();
+  for (const ev of events) {
+    if (ev.type === 'member_left' && ev.handle) {
+      latest.set(ev.handle, ev);
+    }
+  }
+  return latest;
+}
+
+export function mergeRosterLeftEvents(rosterData: any, events: CrewEvent[]): any {
+  const leftEvents = latestMemberLeftEvents(events);
+  const members = Array.isArray(rosterData?.members) ? rosterData.members : [];
+  return {
+    ...rosterData,
+    members: members.map((member: any) => {
+      const normalized = { ...member };
+      delete normalized.left;
+      delete normalized.left_seq;
+      delete normalized.left_at;
+      delete normalized.removing;
+
+      const leftEv = leftEvents.get(member?.handle);
+      if (!leftEv) return normalized;
+      return {
+        ...normalized,
+        left: true,
+        left_seq: leftEv.seq,
+        left_at: leftEv.ts,
+      };
+    }),
+  };
+}
+
+function latestMemberLeftEvent(events: CrewEvent[], handle: string): CrewEvent | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.type === 'member_left' && ev.handle === handle) return ev;
+  }
+  return undefined;
+}
+
+function formatManualKillBlockCommand(sessionLabel: string, blockId: string): string {
+  return `rex ${formatKillBlockArgs(sessionLabel, blockId).join(' ')}`;
+}
+
+function removedMemberBlockWarning(sessionLabel: string, blockId: string): string {
+  return `成员已移出 mission，但 block \`${blockId}\` 可能仍存活；如需手动关闭，请运行：${formatManualKillBlockCommand(sessionLabel, blockId)}`;
+}
+
+function removeRoleCommittedError(
+  sessionLabel: string,
+  blockId: string,
+  exitCode: number,
+  err: unknown
+): CrewCliError {
+  const detail = err instanceof Error && err.message ? `关闭 block 失败：${err.message}\n` : '';
+  return new CrewCliError(
+    `${detail}${removedMemberBlockWarning(sessionLabel, blockId)}`,
+    exitCode
+  );
+}
+
+function errorText(err: any): string {
+  return [err?.message, err?.stderr, err?.stdout]
+    .filter((part) => typeof part === 'string' && part.length > 0)
+    .join('\n');
+}
+
+function isKillBlockTargetNotFound(err: any): boolean {
+  const text = errorText(err);
+  return (
+    /block target\s+["']?[^\s"']+["']?\s+not found/i.test(text) ||
+    /session target\s+["']?[^\s"']+["']?\s+not found/i.test(text) ||
+    /session scope:\s*session\s+["']?[^\s"']+["']?\s+not found/i.test(text)
+  );
+}
+
 export async function followMissionFeed(
   eventsPath: string,
   options: FollowFeedOptions
@@ -967,6 +1049,7 @@ export async function addRoleToMission(
   const missionData = JSON.parse(fs.readFileSync(ctx.missionJsonPath, 'utf-8'));
   const rosterData = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
   const events = readEvents(ctx.eventsPath);
+  const rosterLeftView = mergeRosterLeftEvents(rosterData, events);
 
   // 解析并校验 role / handle
   const config = loadConfig({ cwd: ctx.cwd });
@@ -1001,7 +1084,7 @@ export async function addRoleToMission(
   }
 
   // 生成 brief.md
-  const activeMembers = (rosterData.members || []).filter((m: any) => !m.left);
+  const activeMembers = (rosterLeftView.members || []).filter((m: any) => !m.left);
   const rosterSummary = formatRosterSummary([...activeMembers, resolved]);
 
   let goal = '';
@@ -1122,42 +1205,64 @@ export async function removeRoleFromMission(
   });
 
   const rosterData = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+  const events = readEvents(ctx.eventsPath);
   const member = (rosterData.members || []).find((m: any) => m.handle === options.handle);
   if (!member) {
     throw new CrewCliError(`Member "${options.handle}" not found in mission`, 2);
   }
-  if (member.left) {
-    throw new CrewCliError(`Member "${options.handle}" has already left the mission`, 1);
-  }
 
   const sessionLabel = `crew-${ctx.id}`;
-  if (member.block_id) {
-    try {
-      await rex.killBlock(sessionLabel, member.block_id);
-    } catch (err: any) {
-      if (err?.exitCode === 3 || err?.code === 3) {
-        throw new CrewCliError(err.message || 'Rex server unreachable', 3);
-      }
-      // 非 exitCode 3 忽略继续
-    }
+  const blockId = member.block_id || '';
+  if (latestMemberLeftEvent(events, options.handle)) {
+    throw new CrewCliError(
+      `Member "${options.handle}" has already left the mission.\n${removedMemberBlockWarning(sessionLabel, blockId)}`,
+      1
+    );
   }
 
   const leftEv = appendEvent(ctx.eventsPath, {
     type: 'member_left',
     handle: member.handle,
-    block_id: member.block_id || '',
+    block_id: blockId,
     reason: 'removed',
   });
 
-  member.left = true;
-  member.left_seq = leftEv.seq;
-  member.left_at = leftEv.ts;
-  writeRosterAtomic(ctx.rosterPath, rosterData);
+  const freshRosterData = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+  const freshMembers = Array.isArray(freshRosterData.members) ? freshRosterData.members : [];
+  const freshMember = freshMembers.find((m: any) => m.handle === options.handle);
+  if (freshMember) {
+    const updatedMember = { ...freshMember };
+    delete updatedMember.removing;
+    updatedMember.left = true;
+    updatedMember.left_seq = leftEv.seq;
+    updatedMember.left_at = leftEv.ts;
+    freshRosterData.members = freshMembers.map((m: any) =>
+      m.handle === options.handle ? updatedMember : m
+    );
+    writeRosterAtomic(ctx.rosterPath, freshRosterData);
+  }
+
+  if (blockId) {
+    try {
+      await rex.killBlock(sessionLabel, blockId);
+    } catch (err: any) {
+      if (isKillBlockTargetNotFound(err)) {
+        return {
+          missionId: ctx.id,
+          handle: member.handle,
+          block_id: blockId,
+          left_seq: leftEv.seq,
+        };
+      }
+      const exitCode = err?.exitCode === 3 || err?.code === 3 ? 3 : 1;
+      throw removeRoleCommittedError(sessionLabel, blockId, exitCode, err);
+    }
+  }
 
   return {
     missionId: ctx.id,
     handle: member.handle,
-    block_id: member.block_id || '',
+    block_id: blockId,
     left_seq: leftEv.seq,
   };
 }

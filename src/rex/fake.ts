@@ -23,7 +23,17 @@ interface FakeBlock {
   windowId: string;
   captureText?: string;
   programStatus?: any;
+  processInfo?: any;
   owner?: string;
+}
+
+export interface FakeProcessExitOptions {
+  /** true 模拟非 keep-open 退出后 block_closed；false 模拟 keep-open/快速失败后保留 block */
+  closeBlock?: boolean;
+  exitCode?: number;
+  error?: string;
+  /** 覆盖 working/blocked 的 OSC 7501 记录在 child_exited 前自动移除的默认行为（design §13 F14） */
+  removeProgramStatus?: boolean;
 }
 
 interface FakeWindow {
@@ -95,6 +105,7 @@ export class FakeRexAdapter implements RexAdapter {
       blockId,
       label: options.window || 'shell',
       windowId,
+      processInfo: { last_exit: null },
     };
 
     const win: FakeWindow = {
@@ -137,6 +148,7 @@ export class FakeRexAdapter implements RexAdapter {
       blockId,
       label: options.label || 'shell',
       windowId,
+      processInfo: { last_exit: null },
     };
 
     const win: FakeWindow = {
@@ -196,33 +208,70 @@ export class FakeRexAdapter implements RexAdapter {
   async callBlock(sessionName: string, blockId: string, method: string, params?: any): Promise<any> {
     this.calls.push({ method: 'callBlock', args: { session: sessionName, blockId, method, params } });
     const session = this.findSession(sessionName);
-    const block = session?.blocks.get(blockId);
+    if (!session) {
+      throw new Error(`Session not found: ${sessionName}`);
+    }
+    const block = session.blocks.get(blockId);
+    if (!block) {
+      throw new Error(`block target "${blockId}" not found`);
+    }
     if (method === 'program_status') {
-      return block?.programStatus || { records: [] };
+      return block.programStatus || { records: [] };
+    }
+    if (method === 'process') {
+      return block.processInfo || { last_exit: null };
     }
     return {};
   }
 
+  private requireSession(sessionName: string): FakeSession {
+    const session = this.findSession(sessionName);
+    if (!session) {
+      throw new Error(`session target "${sessionName}" not found`);
+    }
+    return session;
+  }
+
+  private requireBlock(sessionName: string, blockId: string): FakeBlock {
+    const session = this.requireSession(sessionName);
+    const block = session.blocks.get(blockId);
+    if (!block) {
+      throw new Error(`block target "${blockId}" not found`);
+    }
+    return block;
+  }
+
   async capture(sessionName: string, blockId?: string, options?: { trim?: boolean }): Promise<string> {
     this.calls.push({ method: 'capture', args: { session: sessionName, blockId, options } });
-    const session = this.findSession(sessionName);
-    if (!session) return '';
+    const session = this.requireSession(sessionName);
     let b: FakeBlock | undefined;
     if (blockId) {
       b = session.blocks.get(blockId);
+      if (!b) throw new Error(`block target "${blockId}" not found`);
     } else {
       b = session.blocks.values().next().value;
+      if (!b) throw new Error(`no block found in session "${sessionName}"`);
     }
-    const text = b?.captureText || '';
+    const text = b.captureText || '';
     return options?.trim ? text.trim() : text;
   }
 
   async sendText(sessionName: string, blockId: string | undefined, text: string): Promise<void> {
     this.calls.push({ method: 'sendText', args: { session: sessionName, blockId, text } });
+    if (blockId) {
+      this.requireBlock(sessionName, blockId);
+    } else {
+      this.requireSession(sessionName);
+    }
   }
 
   async sendKey(sessionName: string, blockId: string | undefined, key: string): Promise<void> {
     this.calls.push({ method: 'sendKey', args: { session: sessionName, blockId, key } });
+    if (blockId) {
+      this.requireBlock(sessionName, blockId);
+    } else {
+      this.requireSession(sessionName);
+    }
   }
 
   async focus(sessionName: string, target?: string): Promise<void> {
@@ -258,11 +307,102 @@ export class FakeRexAdapter implements RexAdapter {
   async killBlock(sessionName: string, blockId: string): Promise<void> {
     this.calls.push({ method: 'killBlock', args: { session: sessionName, blockId } });
     const session = this.findSession(sessionName);
-    if (!session) return;
+    if (!session) {
+      throw new Error(`session target "${sessionName}" not found`);
+    }
+    if (!session.blocks.has(blockId)) {
+      throw new Error(`block target "${blockId}" not found`);
+    }
     session.blocks.delete(blockId);
     for (const win of session.windows.values()) {
       win.blockIds = win.blockIds.filter((id) => id !== blockId);
     }
+    this.emitSessionEvent(session.label, {
+      type: 'session_event',
+      payload: {
+        session_id: session.sessionId,
+        event: {
+          type: 'block_closed',
+          payload: { block_id: blockId },
+        },
+      },
+    });
+  }
+
+  /**
+   * 模拟 Rex 子进程退出（design §13 F12-F14）：
+   * - 默认按非 keep-open 处理：child_exited 后删除 block 并发出 block_closed；
+   * - closeBlock=false 时保留 block，process.last_exit 非空；
+   * - removeProgramStatus 模拟 working/blocked 记录退出前被移除；idle/done/error 可保留为 stale 记录。
+   */
+  simulateProcessExit(blockId: string, options: FakeProcessExitOptions = {}): void {
+    for (const session of this.sessions.values()) {
+      const block = session.blocks.get(blockId);
+      if (!block) continue;
+
+      const exitCode = options.exitCode ?? 0;
+      const lastExit: Record<string, any> = { exit_code: exitCode };
+      if (options.error !== undefined) {
+        lastExit.error = options.error;
+      }
+      block.processInfo = {
+        ...(block.processInfo || {}),
+        last_exit: lastExit,
+      };
+
+      const emitBlockEvent = (name: string, payload: Record<string, any>) => {
+        this.emitSessionEvent(session.label, {
+          type: 'session_event',
+          payload: {
+            session_id: session.sessionId,
+            event: {
+              type: 'block_event',
+              payload: {
+                block_id: blockId,
+                creator_name: 'com.superlogical.terminal',
+                name,
+                payload,
+              },
+            },
+          },
+        });
+      };
+
+      const currentRecord = Array.isArray(block.programStatus?.records)
+        ? block.programStatus.records[0]
+        : block.programStatus;
+      const currentState = currentRecord?.state;
+      const shouldRemoveProgramStatus =
+        options.removeProgramStatus ?? (currentState === 'working' || currentState === 'blocked');
+      if (shouldRemoveProgramStatus) {
+        block.programStatus = { records: [] };
+        emitBlockEvent('program_status_removed', {
+          ids: [''],
+          reason: 'child_exited',
+        });
+      }
+
+      emitBlockEvent('child_exited', { ...lastExit });
+
+      if (options.closeBlock ?? true) {
+        session.blocks.delete(blockId);
+        for (const win of session.windows.values()) {
+          win.blockIds = win.blockIds.filter((id) => id !== blockId);
+        }
+        this.emitSessionEvent(session.label, {
+          type: 'session_event',
+          payload: {
+            session_id: session.sessionId,
+            event: {
+              type: 'block_closed',
+              payload: { block_id: blockId },
+            },
+          },
+        });
+      }
+      return;
+    }
+    throw new Error(`block target "${blockId}" not found`);
   }
 
   async listClients(): Promise<RexClientInfo[]> {
@@ -334,6 +474,33 @@ export class FakeRexAdapter implements RexAdapter {
         });
         return;
       }
+    }
+  }
+
+  /** 模拟 OSC 7501 记录被移除：后续 program_status 查询返回空 records，并发出移除事件。 */
+  removeBlockProgramStatus(blockId: string, reason = 'report'): void {
+    for (const session of this.sessions.values()) {
+      const b = session.blocks.get(blockId);
+      if (!b) continue;
+      b.programStatus = { records: [] };
+      this.emitSessionEvent(session.label, {
+        type: 'session_event',
+        payload: {
+          session_id: session.sessionId,
+          event: {
+            type: 'block_event',
+            payload: {
+              block_id: blockId,
+              name: 'program_status_removed',
+              payload: {
+                ids: [''],
+                reason,
+              },
+            },
+          },
+        },
+      });
+      return;
     }
   }
 

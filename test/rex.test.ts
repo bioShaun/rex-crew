@@ -286,6 +286,94 @@ describe('FakeRexAdapter (M2 Rex Adapter Layer)', () => {
     expect(blocks[0].blockId).toBe(res.blockId);
     expect(fake.calls.some((c) => c.method === 'killBlock' && c.args.blockId === block2.blockId)).toBe(true);
   });
+
+  test('进程退出建模：支持保留 block+last_exit、program_status_removed/空 records 与 block 删除', async () => {
+    const session = 'crew-fake-process-exit';
+    await fake.newSession(session, {
+      window: 'console',
+      command: ['bash'],
+    });
+    const fastFail = await fake.runBlock(session, { label: 'fast-fail', command: ['sh'] });
+    const staleIdle = await fake.runBlock(session, { label: 'stale-idle', command: ['sh'] });
+    const workingExit = await fake.runBlock(session, { label: 'working-exit', command: ['sh'] });
+    const closingExit = await fake.runBlock(session, { label: 'closing-exit', command: ['sh'] });
+
+    expect(typeof (fake as any).simulateProcessExit).toBe('function');
+
+    const seenEvents: any[] = [];
+    fake.subscribeEvents(session, (ev) => seenEvents.push(ev));
+
+    // F13：快速失败可保留 block，process.last_exit 有值且 program_status records 为空。
+    (fake as any).simulateProcessExit(fastFail.blockId, {
+      closeBlock: false,
+      exitCode: 7,
+      error: 'exit status 7',
+    });
+    let blocks = await fake.listBlocks(session);
+    expect(blocks.some((b) => b.blockId === fastFail.blockId)).toBe(true);
+    const fastProcess = await fake.callBlock(session, fastFail.blockId, 'process');
+    expect(fastProcess.last_exit).toEqual({ exit_code: 7, error: 'exit status 7' });
+    const fastStatus = await fake.callBlock(session, fastFail.blockId, 'program_status');
+    expect(fastStatus.records).toEqual([]);
+
+    // F14：keep-open 退出可保留 stale idle；没有 removeProgramStatus 时不得清掉该记录。
+    fake.setBlockProgramStatus(staleIdle.blockId, { records: [{ state: 'idle' }] });
+    (fake as any).simulateProcessExit(staleIdle.blockId, {
+      closeBlock: false,
+      exitCode: 0,
+    });
+    const staleStatus = await fake.callBlock(session, staleIdle.blockId, 'program_status');
+    expect(staleStatus.records[0].state).toBe('idle');
+    const staleProcess = await fake.callBlock(session, staleIdle.blockId, 'process');
+    expect(staleProcess.last_exit).toEqual({ exit_code: 0 });
+
+    // F14：working/blocked 退出后 program_status_removed，随后 records 为空。
+    fake.setBlockProgramStatus(workingExit.blockId, { records: [{ state: 'working' }] });
+    seenEvents.length = 0;
+    (fake as any).simulateProcessExit(workingExit.blockId, {
+      closeBlock: false,
+      exitCode: 0,
+    });
+    const workingStatus = await fake.callBlock(session, workingExit.blockId, 'program_status');
+    expect(workingStatus.records).toEqual([]);
+    const workingEventNames = seenEvents
+      .filter((ev) => ev?.payload?.event?.payload?.block_id === workingExit.blockId)
+      .map((ev) => ev?.payload?.event?.payload?.name);
+    expect(workingEventNames).toEqual(['program_status_removed', 'child_exited']);
+
+    // F12：非 keep-open 正常退出通常 child_exited 后 block_closed，block ls 不再列出。
+    (fake as any).simulateProcessExit(closingExit.blockId, {
+      closeBlock: true,
+      exitCode: 0,
+    });
+    blocks = await fake.listBlocks(session);
+    expect(blocks.some((b) => b.blockId === closingExit.blockId)).toBe(false);
+    await expect(fake.callBlock(session, closingExit.blockId, 'process')).rejects.toThrow('not found');
+  });
+
+  test('负路径：missing block/session 时 capture/sendText/sendKey 抛 not found，killBlock 发 block_closed', async () => {
+    const session = 'crew-fake-negative-paths';
+    await fake.newSession(session, { command: ['bash'] });
+    const blk = await fake.runBlock(session, { label: 'target', command: ['sh'] });
+
+    const seenEvents: any[] = [];
+    fake.subscribeEvents(session, (ev) => seenEvents.push(ev));
+    await fake.killBlock(session, blk.blockId);
+
+    expect(
+      seenEvents.some(
+        (ev) =>
+          ev?.payload?.event?.type === 'block_closed' &&
+          ev?.payload?.event?.payload?.block_id === blk.blockId
+      )
+    ).toBe(true);
+    await expect(fake.capture(session, blk.blockId)).rejects.toThrow('not found');
+    await expect(fake.sendText(session, blk.blockId, 'x')).rejects.toThrow('not found');
+    await expect(fake.sendKey(session, blk.blockId, 'enter')).rejects.toThrow('not found');
+    await expect(fake.capture('missing-session', blk.blockId)).rejects.toThrow('not found');
+    await expect(fake.sendText('missing-session', blk.blockId, 'x')).rejects.toThrow('not found');
+    await expect(fake.sendKey('missing-session', blk.blockId, 'enter')).rejects.toThrow('not found');
+  });
 });
 
 

@@ -119,17 +119,27 @@ describe('Daemon投递与状态机制 (design.md §7, §12 M3)', () => {
       expect(determineReadiness(input2, now)).toBe('ready');
     });
 
-    test('readiness: ready - 无 Rex 状态时输出安静时间 ≥ 3s', () => {
+    test('readiness: 无 Rex 状态时不按输出安静兜底为 ready（本阶段仅支持上报 program_status 的 runtime）', () => {
       const now = 50000;
-      const input: ReadinessInput = {
-        hasSeenIdle: true,
+      const neverIdle: ReadinessInput = {
+        hasSeenIdle: false,
         startTime: 1000,
-        lastOutputTime: 46000, // 4s 前最后输出
+        lastOutputTime: 1000,
         rexStatus: undefined,
         isBlockAlive: true,
         isLeftover: false,
       };
-      expect(determineReadiness(input, now)).toBe('ready');
+      expect(determineReadiness(neverIdle, now)).toBe('starting');
+
+      const previouslyIdle: ReadinessInput = {
+        hasSeenIdle: true,
+        startTime: 1000,
+        lastOutputTime: 46000,
+        rexStatus: undefined,
+        isBlockAlive: true,
+        isLeftover: false,
+      };
+      expect(determineReadiness(previouslyIdle, now)).toBe('busy');
     });
 
     test('readiness: gone - block 不存在或进程已退出', () => {

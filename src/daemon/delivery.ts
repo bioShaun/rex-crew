@@ -28,8 +28,13 @@ export async function getBlockStatusDetail(
 ): Promise<BlockStatusDetail | undefined> {
   try {
     const res = await rex.callBlock(session, blockId, 'program_status');
-    const rec = res?.records?.[0] || res;
-    if (!rec) return undefined;
+    const rec = Array.isArray(res?.records) ? res.records[0] : res;
+    if (Array.isArray(res?.records) && res.records.length === 0) {
+      // 查询成功但 records 为空：这是“状态缺失”，调用方必须清掉旧状态，
+      // 不能把 records 容器本身误当成一条 record（B0/F13）。
+      return {};
+    }
+    if (!rec || typeof rec !== 'object') return undefined;
     return {
       state: rec.state,
       msg: rec.msg,

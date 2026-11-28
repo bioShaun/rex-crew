@@ -947,7 +947,7 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
       id: string;
       title: string;
       rexSessionId: string;
-      members: Array<{ handle: string; role: string; runtime: string; block_id: string }>;
+      members: Array<{ handle: string; role: string; runtime: string; block_id: string; left?: boolean }>;
       initialEventsJsonl?: string;
     },
     fn: (ctx: MissionContext) => Promise<void>
@@ -1227,7 +1227,165 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
     });
   });
 
-  describe('15. 审计回归: mission_state 标题与未知 handle', () => {
+  describe('15. B3/D18 Rex 生命周期事件降级与 left 渲染', () => {
+    it('member_left 已提交但 roster 无 left 缓存时，MissionApp 卡片显示已离开', async () => {
+      const fakeRex = new FakeRexAdapter();
+      const sessionRes = await fakeRex.newSession('sess-left-event', { window: 'main' });
+
+      await withTempMissionFixture(
+        'tui-left-event',
+        {
+          id: 'left-event-m1',
+          title: 'left event 渲染',
+          rexSessionId: 'sess-left-event',
+          members: [{ handle: 'planner', role: 'Planner', runtime: 'agent', block_id: sessionRes.blockId }],
+        },
+        async (ctx) => {
+          const { lastFrame, unmount } = render(<MissionApp context={ctx} rex={fakeRex} />);
+          try {
+            await tick(50);
+            expect(lastFrame() || '').not.toContain('(已离开)');
+
+            appendEvent(ctx.eventsPath, {
+              type: 'member_left',
+              handle: 'planner',
+              block_id: sessionRes.blockId,
+              reason: 'removed',
+            });
+            await tick(350);
+
+            const frame = lastFrame() || '';
+            expect(frame).toContain('planner');
+            expect(frame).toContain('(已离开)');
+            expect(frame).toContain('stopped');
+          } finally {
+            unmount();
+          }
+        }
+      );
+    });
+
+    it('roster 只有 left 缓存、events 无 member_left 时，MissionApp 不把缓存当权威', async () => {
+      const fakeRex = new FakeRexAdapter();
+      const sessionRes = await fakeRex.newSession('sess-left-cache-only', { window: 'main' });
+
+      await withTempMissionFixture(
+        'tui-left-cache-only',
+        {
+          id: 'left-cache-only-m1',
+          title: 'left cache 非权威',
+          rexSessionId: 'sess-left-cache-only',
+          members: [
+            {
+              handle: 'planner',
+              role: 'Planner',
+              runtime: 'agent',
+              block_id: sessionRes.blockId,
+              left: true,
+            },
+          ],
+        },
+        async (ctx) => {
+          const { lastFrame, unmount } = render(<MissionApp context={ctx} rex={fakeRex} />);
+          try {
+            await tick(50);
+            const frame = lastFrame() || '';
+            expect(frame).toContain('planner');
+            expect(frame).not.toContain('(已离开)');
+            expect(frame).not.toContain('stopped');
+          } finally {
+            unmount();
+          }
+        }
+      );
+    });
+
+    const lifecycleCases = ['program_status_removed', 'child_exited', 'block_closed'] as const;
+    for (const eventName of lifecycleCases) {
+      for (const wrapped of [true, false]) {
+        it(`${eventName} ${wrapped ? 'session_event 包装' : '裸 block_event'}：清 live、卡片 unknown、不覆盖 daemon failed`, async () => {
+          const fakeRex = new FakeRexAdapter();
+          const sessionRes = await fakeRex.newSession(`sess-${eventName}-${wrapped}`, { window: 'main' });
+          const blockId = sessionRes.blockId;
+          const makeLifecycleEvent = () => {
+            const bare =
+              eventName === 'block_closed'
+                ? { type: 'block_closed', payload: { block_id: blockId } }
+                : {
+                    type: 'block_event',
+                    payload: {
+                      block_id: blockId,
+                      name: eventName,
+                      payload:
+                        eventName === 'program_status_removed'
+                          ? { ids: [''], reason: 'child_exited' }
+                          : { exit_code: 0 },
+                    },
+                  };
+            return wrapped
+              ? {
+                  type: 'session_event',
+                  payload: { session_id: sessionRes.sessionId, event: bare },
+                }
+              : bare;
+          };
+
+          await withTempMissionFixture(
+            `tui-${eventName}-${wrapped}`,
+            {
+              id: `rex-${eventName}-${wrapped}`,
+              title: 'Rex lifecycle degradation',
+              rexSessionId: `sess-${eventName}-${wrapped}`,
+              members: [{ handle: 'planner', role: 'Planner', runtime: 'agent', block_id: blockId }],
+            },
+            async (ctx) => {
+              const { lastFrame, unmount } = render(<MissionApp context={ctx} rex={fakeRex} />);
+              try {
+                await tick(50);
+                fakeRex.setBlockProgramStatus(blockId, {
+                  state: 'idle',
+                  msg: 'live idle',
+                  app: 'pi',
+                });
+                await tick(50);
+                expect(lastFrame() || '').toContain('idle · live idle');
+
+                fakeRex.emitEvent(makeLifecycleEvent());
+                await tick(50);
+                let frame = lastFrame() || '';
+                expect(frame).toContain('unknown');
+                expect(frame).not.toContain('idle · live idle');
+
+                appendEvent(ctx.eventsPath, {
+                  type: 'member_status',
+                  handle: 'planner',
+                  state: 'failed',
+                  msg: 'terminal failed',
+                  source: 'poll',
+                  exit_evidence: 'child_exited',
+                });
+                await tick(350);
+                frame = lastFrame() || '';
+                expect(frame).toContain('failed');
+                expect(frame).toContain('terminal failed');
+
+                fakeRex.emitEvent(makeLifecycleEvent());
+                await tick(50);
+                frame = lastFrame() || '';
+                expect(frame).toContain('failed');
+                expect(frame).toContain('terminal failed');
+                expect(frame).not.toContain('unknown');
+              } finally {
+                unmount();
+              }
+            }
+          );
+        });
+      }
+    }
+  });
+
+  describe('16. 审计回归: mission_state 标题与未知 handle', () => {
     it('标题栏优先展示 daemon 写入的 mission_state', () => {
       const { lastFrame } = render(
         <App
@@ -1238,6 +1396,31 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
         />
       );
       expect(lastFrame() || '').toContain('FAILED');
+    });
+
+    it('无 mission_state 时标题栏显示 STARTING，不从成员快照误导性推导 SETTLED', () => {
+      const idleOnlyMembers: Member[] = [
+        {
+          handle: 'planner',
+          role: '规划任务',
+          runtime: 'pi',
+          block: 'block-starting',
+          state: 'idle',
+          msg: 'ready',
+          unread: 0,
+          delivery: 'idle',
+        },
+      ];
+      const { lastFrame } = render(
+        <App
+          title="测试 mission_state fallback"
+          initialMembers={idleOnlyMembers}
+          initialFeed={[]}
+        />
+      );
+      const frame = lastFrame() || '';
+      expect(frame).toContain('STARTING');
+      expect(frame).not.toContain('SETTLED');
     });
 
     it('composer 输入未知开头 @handle 时拒绝发送且不静默广播', async () => {

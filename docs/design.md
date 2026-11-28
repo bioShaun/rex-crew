@@ -208,7 +208,7 @@ crew roster                         # 查看成员与状态
 | `ready` | Rex 状态 `idle`/`done` | 可以尝试投递 |
 | `gone` | block 不存在，或有明确进程退出证据（`child_exited` 或 `process.last_exit` 非空） | 保留积压，在 console 标红，不再投递 |
 
-退出判定按以下优先级：以 `member_left` 事件为 left 的唯一提交点（remove-role 先写该事件，再关闭 block，最后写 roster 缓存），已 left 的成员不参与异常退出判定；否则 `child_exited`/`program_status_removed{reason:"child_exited"}`、`process.last_exit` 非空或 block 缺失 => `gone`/`failed`。block 仍存在但没有这些明确证据时，不得仅因 `program_status` 缺失、`records` 为空、或 keep-open block 中残留的 stale `idle`/`done`/`error` 而判死；未知/缺失状态也不是 `idle`。一旦收到 `child_exited` 或 `program_status_removed{reason:"child_exited"}`，成员立即进入 exit-suspected：stale 状态不得再用于 ready/补 enter/allIdle，但最终 `failed` 判定可延迟到 reconcile。`program_status` 查询失败同样使当前可用状态未知（可另存展示用 lastKnown），不得继续用旧状态投递或聚合。
+退出判定按以下优先级：以 `member_left` 事件为 left 的唯一提交点（remove-role 先写该事件，再重读 roster 写 left 缓存，最后尽力关闭 block），已 left 的成员不参与异常退出判定；否则 `child_exited`/`program_status_removed{reason:"child_exited"}`、`process.last_exit` 非空或 block 缺失 => `gone`/`failed`。block 仍存在但没有这些明确证据时，不得仅因 `program_status` 缺失、`records` 为空、或 keep-open block 中残留的 stale `idle`/`done`/`error` 而判死；未知/缺失状态也不是 `idle`。一旦收到 `child_exited` 或 `program_status_removed{reason:"child_exited"}`，成员立即进入 exit-suspected：stale 状态不得再用于 ready/补 enter/allIdle，但最终 `failed` 判定可延迟到 reconcile。`program_status` 查询失败同样使当前可用状态未知（可另存展示用 lastKnown），不得继续用旧状态投递或聚合。
 
 人在成员 pane 里打草稿：第一阶段无法观测，和 Runner 一样"未知不阻塞"。这一风险在 §13 记录。
 
@@ -419,6 +419,7 @@ test/          与 src 对应；用 bun test
 | F14 | `--keep-open` terminal 程序退出后 block 保留；`process.last_exit` 非 null。OSC 7501 生命周期：`working`/`blocked` 在退出后移除，`idle`/`done`/`error` 在保留 block 中仍可读出 | 已核实（B0 2026-11-28） |
 | F15 | `rex capture --trim` 仍返回全部 screen+scrollback；2000 行约 80 列输出实测 4001 行、184014 字节，且与未加 `--trim` 字节数相同 | 已核实（B0 2026-11-28） |
 | F16 | `rex events -s S --json` 在 session destroyed 后不自动退出：已收到 `session_destroyed`，2.056s 后进程仍运行；调用方必须自己终止/重订阅 | 已核实（B0 2026-11-28） |
+| F17 | `rex block close` 对不存在 block 退出 3，stderr 为 `block target "<id>" not found`；session 不存在时 stderr 含 `session scope: session "<id>" not found`。因此 close 的 not-found 必须先按 stderr 文案分类，不能先按退出码 3 当 Rex 不可达 | 已核实（B3 第三轮 2026-11-28） |
 | Q1 | 默认 pair 的 **pi**（Rex 对 Pi 不支持 hook）是否上报 Rex `program_status`？ | **已解决**（见 F9） |
 | Q2 | `rex focus -s <session> <block>` 能否让正在看其他 session 的 Rex.app 切过来？可能需要 `-C <client>` | **待核实**（M4 人工，待 Rex.app 实测并截图） |
 | Q3 | Rex.app 中输入法的候选框是否跟随 `useCursor` 的位置 | **待核实**（M4 人工，待 Rex.app 实测并截图） |
@@ -576,6 +577,18 @@ Error: block target "block:01a2206a-c15e-7ac8-9652-f44f4ddc6030" not found
 ```json
 {"type":"block_event","payload":{"block_id":"block:01a2206a-c12a-7c42-a10b-398222166e4f","creator_name":"com.superlogical.terminal","name":"program_status_removed","payload":{"ids":[""],"reason":"child_exited"}}}
 {"type":"block_event","payload":{"block_id":"block:01a2206a-c12a-7c42-a10b-398222166e4f","creator_name":"com.superlogical.terminal","name":"child_exited","payload":{"exit_code":0}}}
+```
+
+**F17 `block close` 对不存在目标的报错。** B3 第三轮补测（probe 原始文件：`.tmp-test/b3-rex-close-probe/result.txt`）：
+
+```console
+$ rex block close -s session:01a221a6-4abb-719d-b68f-005e35155297 block:00000000-0000-0000-0000-000000000000
+[exit 3]
+Error: block target "block:00000000-0000-0000-0000-000000000000" not found
+
+$ rex block close -s session:00000000-0000-0000-0000-000000000000 block:00000000-0000-0000-0000-000000000000
+[exit 3]
+Error: block target "block:00000000-0000-0000-0000-000000000000" not found: session scope: session "session:00000000-0000-0000-0000-000000000000" not found
 ```
 
 **F15 capture 体积。** 2000 行约 80 列输出后：

@@ -83,12 +83,10 @@ export function determineReadiness(
     return 'ready';
   }
 
-  // 6. 没有 Rex 状态的 runtime 输出安静 ≥ 3 s
+  // 6. 本阶段只支持上报 program_status 的 runtime（D3）。
+  // 缺失/未知状态都不是 idle，也不能用“输出安静”推断 ready；
+  // 无证据时保持保守，不向可能仍在忙碌的进程敲 notice。
   if (!input.rexStatus) {
-    const quietElapsed = now - input.lastOutputTime;
-    if (quietElapsed >= 3000) {
-      return 'ready';
-    }
     return input.hasSeenIdle ? 'busy' : 'starting';
   }
 
