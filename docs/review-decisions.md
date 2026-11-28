@@ -121,12 +121,21 @@
 ### 执行状态记录（2026-11-28）
 
 - B0 已完成并提交 `7b1bd64`；探针结论写入 `docs/design.md` §13。
-- B1 已提交 `14a7a54`；单元/FakeRex 与轻量 shim 验证通过，但 `dist/crew` 在干净 PATH 下完整 M3 冒烟仍待最终重活验证。
+- B1 已提交 `14a7a54`；最终 `dist/crew` 干净 PATH M3 真机冒烟通过（见下方“最终闭环”）。
 - B2 已提交 `97e0274`；契约测试与全量测试通过。
-- **B3 当前暂停，未验收、未提交。** 工作区中保留一套未提交 WIP；全量测试曾达到 `210 pass / 0 fail`，但连续两轮独立 reviewer 均未通过。按“同批连续 2 轮审查不过即停止”的规则已暂停，维护者裁决为“暂停整个计划”。
-- B3 WIP 备份：`.tmp-test/b3-wip.patch`；新增未跟踪测试单独备份为 `.tmp-test/b3-member-liveness.test.ts.wip`（`git diff` patch 不含未跟踪文件）。
+- B3 曾按规则暂停；维护者随后确认 D18 并授权第三轮。第三轮独立 reviewer PASS，已提交 `db39e7d`。早期 WIP 备份仍保留为 `.tmp-test/b3-wip.patch` 与 `.tmp-test/b3-member-liveness.test.ts.wip`，仅作历史审计材料。
 
-#### B3 第二轮复审未解决问题
+#### 最终闭环（2026-11-28）
+
+- 批次提交：B0 `7b1bd64`；B1 `14a7a54`；B2 `97e0274`；B3 `db39e7d`；B4 `0353bba`；B5 `c7899f2`；B6 `5602148`；B7 `75f0919`；B8 `54b2cc4`；#23 Roles 滚动补漏 `83f8d2d`。
+- B3/B4 均经独立 reviewer 复审后通过；B3 的关键契约是 D18（`member_left` 为 remove 唯一提交点），B4 的关键修正是按 seq/watermark 区分未读批次。
+- B7 已测量并决定不优化：约 5 万条事件、默认 pair 的稳态 tick median 约 41–43ms，触发“≤50ms 则 #12/#14 直接关闭”的条件；测量数据与复查触发条件已写入 `docs/design.md` §13，脚本为 `scripts/bench-b7.ts`。
+- 最终独立 worktree `/project/tmp/crew-final-worktree` 在 #23 后的 `83f8d2d` 重新验证：`bun run test`（含 `tsc --noEmit`）297 pass / 0 fail，`bun run build` 成功，`dist/crew` SHA256 `74b96b18a98e2dbbd3f16932525fbd4794490d01344e9c4481ea3ad11f86b9aa`。
+- B1/M3 真机冒烟已在 #23 前的 `54b2cc4` 通过；其后唯一源码变化是 TUI Roles 窗口化，不影响 daemon/PATH/投递链路。冒烟使用无 `crew` 的 PATH 与绝对路径 `dist/crew`，完成 human→planner→executor→planner 一轮并清理 session。详细证据：`.tmp-test/final-m3-smoke-report.md`；mission `20261128-2206-final-m3-220608`。
+- B8 自动部分已关闭：`queues_input_mid_turn` 与 `prototype/` 已删除，`typecheck` 已纳入 `bun run test`，Linux-only 与历史文档标注已同步。#23 的可测试滚动/命中逻辑已补；真实 Rex.app 截图仍属人工验收。
+- 仍需人工/后续确认的仅限：Rex.app 中输入法候选框位置、`rex focus` 真实视觉行为、小于 24 行终端的 Roles 视觉 polish；N9 与 N10 按原决策只记录；daemon 重启后不恢复投递冷却属于当前接受的内存态边界。
+
+#### B3 第二轮复审曾未解决问题（第三轮已闭环）
 
 1. **`remove-role` 回滚后成员可能永久被 daemon 当作 `gone`。** 当前 WIP 先写 roster transient `removing=true`，daemon 会把它折叠为 left 并压下 `isBlockAlive`；若随后 `killBlock` 因 Rex 不可达失败并回滚 roster，`isBlockAlive` 不会恢复，导致实际仍活着的成员不再投递，mission 可能错误走向 `ended`。
 2. **transient `removing` 不是崩溃安全事务。** remove 协议至少包含“写 removing → kill block → append member_left → 写最终 roster”多步；任一中间点崩溃都可能留下 `removing=true` 但无完整 left 元数据。daemon、CLI、TUI 对该字段解释也不一致；atomic rename 只能保证单次文件写入不撕裂，不能保证跨步骤事务或并发 add/remove 的 read-modify-write 不互相覆盖。
@@ -140,9 +149,9 @@
 - 简化 remove 契约（先写 `member_left` 再 best-effort kill）：**本提案采用**。
 - 回滚 B3 WIP 并重新设计：作为第三轮失败后的退路。
 
-#### B3 收尾方案（2026-11-28；Root 提案，architect 已确认并修订；待维护者确认后才恢复执行）
+#### B3 收尾方案（2026-11-28；Root 提案，architect 已确认并修订；维护者已授权第三轮）
 
-**结论：采用“简化 remove 契约”（原方向二），只做一轮定向收尾；不回滚 WIP，不做 `removing` 事务化。** architect 复核结论为“确认，但需修改”，修改已全部并入本节（依据：`.tmp-test/b3-architect-confirm.md`）。这是提案，不是维护者已拍板的决策；维护者此前裁决为“暂停整个计划”，确认前不得派 worker。
+**结论：采用“简化 remove 契约”（原方向二），只做一轮定向收尾；不回滚 WIP，不做 `removing` 事务化。** architect 复核结论为“确认，但需修改”，修改已全部并入本节（依据：`.tmp-test/b3-architect-confirm.md`）。维护者已确认该方向并授权第三轮；同时要求先实测 `rex block close` 对不存在 block 的报错措辞。
 
 ##### 为什么选这条
 
@@ -151,7 +160,7 @@
 - 代价（Rex 失败时可能留下孤儿 block）属罕见边界：按“罕见则 Fail-Fast + 明示”，不建恢复协议。
 - architect 逐崩溃点核对：daemon 与 TUI 在 ②③间 / ③④间 / ④后均已正确忽略 left 成员；CLI 侧有 5 处只读 roster，需改为以 events 为准才算闭环（见 Approach 1）。
 
-##### 决策 D18（待确认）
+##### 决策 D18（已确认）
 
 | 编号 | 关联 | 决策 |
 |---|---|---|
@@ -199,15 +208,15 @@
 
 - 这是 B3 的**第三轮**，也是最后一轮自动推进：reviewer 仍不通过，或修复需引入 D18 之外的持久化字段/协议，立即停止并交回维护者，转原方向三（回滚 B3 WIP，重新设计存活/remove 协议），不再自转。
 - 重新规划触发条件（任一出现即停止，不自行改口径）：
-  - 真实 `rex block close` 对已不存在的 block 的报错与 F12 / FakeRex 的 `target … not found` 措辞不符（分类需重新核对；该措辞目前只在 FakeRex 与 F12 的 `process`/`program_status` 上验证，未对 `block close` 实测）。
+  - 真实 `rex block close` 对已不存在 block 的报错已在 2026-11-28 实测并写入 design F17：退出码也是 3，但 stderr 为 `block target "<id>" not found`；session 不存在时含 `session scope: session "<id>" not found`。因此实现必须先按 stderr 的 not-found 文案分类为成功，再按 exitCode 3 判断 Rex 不可达；若后续真实行为与该措辞不符则停止重规划。
   - 任何读取方需要“left 已提交但 block 还活着”的中间态，或要求 `ended` 必须等 block 关闭后才出现（意味着新增状态）。
   - `statusEpoch` 不够用，需要持久化先后顺序或新增事件。
 - worker 验证连续失败两次，或发现 D18 的步骤顺序与 design/CLI/TUI 现有契约冲突，以纯文本交回 Root，不自行改口径。
 
 ##### 对其余批次的影响
 
-- B4–B8 仍排在 B3 之后；B3 完成前不动 `daemon.ts`、`App.tsx`、`runner.tsx`，避免与 B3 WIP 冲突。
-- B1 的 `dist/crew` 干净 PATH 冒烟仍留到最终重活验证，届时走 `slot`（先 `slot audit`、`slot status` 并写入项目日志）。
+- B4–B8 已在 B3 第三轮提交后按序完成；执行期间遵守了“B3 完成前不动 `daemon.ts`、`App.tsx`、`runner.tsx`”的隔离约束。
+- B1 的 `dist/crew` 干净 PATH 冒烟已在最终重活验证完成，重活均走 `slot`，preflight 与 smoke 证据分别见 `.tmp-test/final-slot-preflight.log` 和 `.tmp-test/final-m3-smoke-report.md`。
 
 ---
 
