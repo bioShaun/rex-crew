@@ -173,7 +173,7 @@ command = "claude"
 
 ## 6. 成员侧协议
 
-成员以环境变量识别身份：`CREW_HOME`、`CREW_MISSION`、`CREW_HANDLE`，`PATH` 前置 crew 的 bin 目录。成员只需会这些命令：
+成员以环境变量识别身份：`CREW_HOME`、`CREW_MISSION`、`CREW_HANDLE`，`PATH` 前置 crew 的 bin 目录（编译二进制模式为 `dirname(process.execPath)`；源码模式 crew 已在 PATH 中、原样继承，见 §10 自举说明）。成员只需会这些命令：
 
 ```
 crew brief                          # 读角色、约定、花名册、目标和本协议（首条 notice 让它先跑这个）
@@ -320,11 +320,13 @@ crew tui <mission>
 
 focus Rex.app client 的选择顺序是：显式 `REX_CLIENT_ID`；根据 `REX_SESSION`/`REX_BLOCK` 的 owner 推断发起命令的终端所在 app client；目标 session 内当前/console/target block 的 owner；最后才是 attached app client 列表。`session.select` 会按候选顺序尝试，首选 client 拒绝 Remote Control 或不可用时自动试下一台，避免多设备同时在线时误选导致整个 focus 失败。
 
+`crew` 有两种运行模式：编译二进制（`bun build --compile` 产物）与源码（`bun src/cli/main.ts`），按入口是否在 Bun 虚拟文件系统（`/$bunfs/`）中区分。编译二进制模式下 console/daemon 直接用 `process.execPath` 的绝对路径自举、不依赖 PATH 查找，并把 `dirname(process.execPath)` 前置到 console/daemon/成员子进程的 PATH（二进制文件名即 crew，成员块内因此可直接运行 `crew`），宿主 PATH 中不需要 crew。源码模式无法自举，仍要求 `crew` 在 PATH 中：`mission start` 先用 `Bun.which('crew')` 检查，缺失时在创建 mission 目录之前 fail-fast（退出码 1）。
+
 `mission start` 的步骤：
-1. 校验 crew。
+1. 校验 crew（先于它做源码模式的 `Bun.which('crew')` fail-fast）。
 2. 建目录，写 mission.json、goal.md、各成员的 brief.md。
-3. `rex new crew-<id> --window console -c <cwd> -- crew tui <id>`。session 标签不用 `:`，避免和 Rex 的 `session:<uuid>` ID 格式混淆。
-4. `rex run -s <session> --label crewd --focus=false -- crew daemon <id>`。
+3. `rex new crew-<id> --window console -c <cwd> -- crew tui <id>`（编译二进制模式用 `process.execPath` 绝对路径替代 `crew`）。session 标签不用 `:`，避免和 Rex 的 `session:<uuid>` ID 格式混淆。
+4. `rex run -s <session> --label crewd --focus=false -- crew daemon <id>`（同样自举替代）。
 5. 对每个 slot 执行 `rex run -s <session> --label <handle> --focus=false -c <cwd> -- env CREW_...=... <command> <args...>`，把 block_id 写进 roster，追加 `member_joined`。
 6. daemon 在各成员第一次 `ready` 时投递首条 notice：`[crew] you are @<handle> in mission <id> - run: crew brief`。
 

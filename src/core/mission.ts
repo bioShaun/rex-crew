@@ -16,6 +16,11 @@ import {
   type QuestionEvent,
   type AnswerEvent,
 } from './events.js';
+import {
+  resolveCrewBootstrap,
+  type CrewBootstrap,
+  type CrewBootstrapInput,
+} from './bootstrap.js';
 import type { RexAdapter, NewSessionResult } from '../rex/adapter.js';
 
 export class CrewCliError extends Error {
@@ -331,6 +336,8 @@ export interface StartMissionOptions {
   goal: string;
   cwd?: string;
   crewHome?: string;
+  /** 覆盖 crew 自举检测输入（测试/嵌入用）；缺省按当前进程自动检测（design §6/§10，D2） */
+  bootstrapInput?: CrewBootstrapInput;
 }
 
 export interface StartMissionResult {
@@ -345,6 +352,11 @@ export async function startMission(
 ): Promise<StartMissionResult> {
   const cwd = options.cwd || process.cwd();
   const crewHome = options.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
+
+  // 0. 解析 crew 自举方式（design §6/§10，D2）：编译二进制用 process.execPath 自举
+  // console/daemon 并把其目录前置到子进程 PATH；源码模式要求 crew 在 PATH。
+  // 必须在创建任何 mission 产物之前完成，源码模式缺 crew 时 fail-fast 不留半成品。
+  const bootstrap = resolveCrewBootstrap(options.bootstrapInput);
 
   // 1. 校验 crew
   const resolvedCrew = validateCrew(options.crewName, loadConfig({ cwd }));
@@ -366,20 +378,21 @@ export async function startMission(
   let sessionRes: NewSessionResult | undefined;
   let sessionStarted = false;
   try {
-    // 3. rex new crew-<id> --window console -c <cwd> -- crew tui <id>
+    // 3. rex new crew-<id> --window console -c <cwd> -- <crewCommand> tui <id>
+    //    编译模式下 crewCommand 为 process.execPath 绝对路径，不依赖 PATH 查找
     sessionRes = await rex.newSession(sessionLabel, {
       window: 'console',
       cwd,
       env: {
         CREW_HOME: crewHome,
         CREW_MISSION: id,
-        PATH: process.env.PATH || '',
+        PATH: bootstrap.childPath,
       },
-      command: ['crew', 'tui', id],
+      command: [bootstrap.crewCommand, 'tui', id],
     });
     sessionStarted = true;
 
-    // 4. rex run -s <session> --label crewd --focus=false -- crew daemon <id>
+    // 4. rex run -s <session> --label crewd --focus=false -- <crewCommand> daemon <id>
     await rex.runBlock(sessionLabel, {
       label: 'crewd',
       focus: false,
@@ -387,15 +400,15 @@ export async function startMission(
       env: {
         CREW_HOME: crewHome,
         CREW_MISSION: id,
-        PATH: process.env.PATH || '',
+        PATH: bootstrap.childPath,
       },
-      command: ['crew', 'daemon', id],
+      command: [bootstrap.crewCommand, 'daemon', id],
     });
 
     // 5. 对每个 slot 执行 rex run -s <session> --label <handle> --focus=false -c <cwd> -- env CREW_...=... <command> <args...>
     const rosterMembers: any[] = [];
     for (const m of resolvedCrew.members) {
-      const env = buildMemberBlockEnv(crewHome, id, m.handle);
+      const env = buildMemberBlockEnv(crewHome, id, m.handle, bootstrap);
 
       const blockRes = await rex.runBlock(sessionLabel, {
         label: m.handle,
@@ -786,14 +799,22 @@ function formatRosterSummary(members: Array<{ handle: string; role: string; runt
   return members.map((m) => `- @${m.handle} (${m.role}, ${m.runtime})`).join('\n');
 }
 
-function buildMemberBlockEnv(crewHome: string, missionId: string, handle: string): Record<string, string> {
+function buildMemberBlockEnv(
+  crewHome: string,
+  missionId: string,
+  handle: string,
+  bootstrap?: CrewBootstrap
+): Record<string, string> {
   const env: Record<string, string> = {
     CREW_HOME: crewHome,
     CREW_MISSION: missionId,
     CREW_HANDLE: handle,
   };
   if (process.env.TCUNI_API_KEY) env.TCUNI_API_KEY = process.env.TCUNI_API_KEY;
-  if (process.env.PATH) env.PATH = process.env.PATH;
+  // design §6：PATH 前置 crew 的 bin 目录（编译模式为 dirname(process.execPath)，
+  // 源码模式下 crew 已在 PATH 中、原样继承），保证成员块内可运行 `crew`。
+  const childPath = bootstrap ? bootstrap.childPath : process.env.PATH;
+  if (childPath) env.PATH = childPath;
   return env;
 }
 
@@ -888,6 +909,8 @@ export interface AddRoleOptions {
   callerHandle?: string; // 默认读 process.env.CREW_HANDLE
   crewHome?: string;
   cwd?: string;
+  /** 覆盖 crew 自举检测输入（测试/嵌入用）；缺省按当前进程自动检测（design §6，D2） */
+  bootstrapInput?: CrewBootstrapInput;
 }
 
 export interface AddRoleResult {
@@ -909,6 +932,10 @@ export async function addRoleToMission(
   rex: RexAdapter
 ): Promise<AddRoleResult> {
   assertHumanOperator(options.callerHandle, 'add');
+
+  // 与 startMission 相同：新成员块内要能运行 crew，源码模式缺 crew 时
+  // 在写 brief / 起 block 之前 fail-fast（design §6，D2）
+  const bootstrap = resolveCrewBootstrap(options.bootstrapInput);
 
   const ctx = findMission({
     missionId: options.missionId,
@@ -985,7 +1012,7 @@ export async function addRoleToMission(
       label: resolved.handle,
       focus: false,
       cwd: ctx.cwd,
-      env: buildMemberBlockEnv(crewHome, ctx.id, resolved.handle),
+      env: buildMemberBlockEnv(crewHome, ctx.id, resolved.handle, bootstrap),
       command: [resolved.command, ...resolved.args],
     });
   } catch (err: any) {
