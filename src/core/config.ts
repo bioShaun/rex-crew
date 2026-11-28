@@ -36,7 +36,6 @@ export interface CrewConfig {
 export interface RuntimeConfig {
   command: string;
   composer_rows?: number;
-  queues_input_mid_turn?: boolean;
   [key: string]: any;
 }
 
@@ -51,7 +50,6 @@ export interface ResolvedMember {
   promptContent: string;
   conventionsContent: string;
   composerRows?: number;
-  queuesInputMidTurn?: boolean;
 }
 
 export interface ResolvedCrew {
@@ -316,7 +314,6 @@ export function resolveRoleMember(
     promptContent: role.promptContent || '',
     conventionsContent: options.conventionsContent || '',
     composerRows: runtime.composer_rows,
-    queuesInputMidTurn: runtime.queues_input_mid_turn,
   };
 }
 

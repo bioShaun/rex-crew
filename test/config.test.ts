@@ -167,7 +167,7 @@ describe('config.ts (§4 Configuration & Validation)', () => {
     });
   });
 
-  describe('Todo 1 & S5 additions (validateHandleSyntax, resolveRoleMember, composer_rows, queues_input_mid_turn)', () => {
+  describe('Todo 1 & S5 additions (validateHandleSyntax, resolveRoleMember, composer_rows)', () => {
     it('validateHandleSyntax validates correct syntax and rejects invalid or reserved handles', () => {
       expect(() => validateHandleSyntax('worker')).not.toThrow();
       expect(() => validateHandleSyntax('sub_agent-1')).not.toThrow();
@@ -182,10 +182,9 @@ describe('config.ts (§4 Configuration & Validation)', () => {
       expect(() => validateHandleSyntax('crew')).toThrow(/reserved word/);
     });
 
-    it('resolveRoleMember resolves single role and passes composerRows / queuesInputMidTurn', () => {
+    it('resolveRoleMember resolves single role and passes composerRows', () => {
       const bundle = loadConfig();
       bundle.runtimes['pi'].composer_rows = 2;
-      bundle.runtimes['pi'].queues_input_mid_turn = true;
 
       const member = resolveRoleMember(
         {
@@ -200,22 +199,20 @@ describe('config.ts (§4 Configuration & Validation)', () => {
       expect(member.role).toBe('Planner');
       expect(member.runtime).toBe('pi');
       expect(member.composerRows).toBe(2);
-      expect(member.queuesInputMidTurn).toBe(true);
       expect(member.conventionsContent).toBe('custom convention');
     });
 
-    it('loadConfig loads composer_rows and queues_input_mid_turn from runtimes.toml', () => {
+    it('loadConfig loads composer_rows from runtimes.toml', () => {
       const cwdConfigDir = path.join(TEST_DIR, '.crew', 'config');
       fs.mkdirSync(cwdConfigDir, { recursive: true });
       fs.writeFileSync(
         path.join(cwdConfigDir, 'runtimes.toml'),
-        '[custom_rt]\ncommand = "bash"\ncomposer_rows = 4\nqueues_input_mid_turn = true\n'
+        '[custom_rt]\ncommand = "bash"\ncomposer_rows = 4\n'
       );
 
       const bundle = loadConfig({ cwd: TEST_DIR });
       expect(bundle.runtimes['custom_rt']).toBeDefined();
       expect(bundle.runtimes['custom_rt'].composer_rows).toBe(4);
-      expect(bundle.runtimes['custom_rt'].queues_input_mid_turn).toBe(true);
     });
   });
 });

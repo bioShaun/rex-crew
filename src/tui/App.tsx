@@ -604,7 +604,9 @@ export function App({
         return submit();
       }
       if (input && (input.includes('\r') || input.includes('\n'))) {
-        const cleanInput = input.replace(/[\r\n]/g, '');
+        // D13：不支持多行草稿；粘贴/块输入中的换行替换为空格（连续换行折叠为一个），
+        // 而不是直接删除粘连前后单词。草稿仍单行化后按既有流程提交。
+        const cleanInput = input.replace(/[\r\n]+/g, ' ');
         const full = text.slice(0, cur) + cleanInput + text.slice(cur);
         return submit(full);
       }
@@ -763,7 +765,7 @@ export function App({
             contentRef={contentRef}
             onMeasureItem={handleMeasureFeedItem}
           />
-          <Composer text={text} cursor={cur} focus={focus === 'composer'} rows={rows} />
+          <Composer text={text} cursor={cur} focus={focus === 'composer'} rows={rows} width={leftWidth} />
           {isMentionOpen ? (
             <MentionPopup
               members={mentionMatches}

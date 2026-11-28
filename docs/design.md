@@ -2,7 +2,8 @@
 
 版本 v0.1 · 2026-11-12 · 状态：已实现，持续修正
 参考：[Runner](https://github.com/yicheng47/runner)（本地浅克隆 `/project/tmp/ref/runner`，重点 `docs/tech/mission-message-delivery.md`、`docs/guide/concepts/{missions,roles,crews}.md`）；现有人工协议 `/public/scripts/tc-skills/skills/rex-pair/SKILL.md`。
-原型：`prototype/tui-proto.tsx`（一次性代码，见 §9.4）。
+
+**运行环境**：仅支持 Linux（跨进程文件锁经 `bun:ffi` 直接调用 libc `flock(2)`，见 §13 F7，属有意决策，不抽象 lock backend）。
 
 **给实现者**：§1–§5 每个里程碑都要读；§6–§9 在做到对应里程碑时读；§12 列出每个里程碑的交付与验收，§13 是已核实事实和待核实项。凡是 §13 标"待核实"的行为，先写一个小 spike 核实，再按结果实现，并把结论回写 §13。
 
@@ -195,7 +196,7 @@ crew roster                         # 查看成员与状态
 ### 7.1 输入
 
 - 日志尾随：inotify（`fs.watch`）提示变化，加 500 ms 兜底读取；每批读完再统一计算各成员未读数（同一批里"读 A、收 B"不能丢 B 的唤醒）。
-- 成员状态：`rex events -s <session> --json` 中的 `program_status_changed`（§13 F2），断线自动重连；启动和重连时对每个成员 `rex block call ... program_status` 取一次快照。
+- 成员状态：`rex events -s <session> --json` 中的 `program_status_changed`（§13 F2），断线自动重连，重连等待为 capped exponential backoff（首次 1 s，连续立即失败指数翻倍、封顶 30 s；连接存活 ≥10 s 后断开则重置回 1 s），计时走注入的 Clock；启动和重连时对每个成员 `rex block call ... program_status` 取一次快照。
 - Rex 控制命令（`spawnSync` 实现的单次调用）统一使用 10 s 的 `REX_COMMAND_TIMEOUT`，避免 rex 卡住时无限冻结 daemon。`rex events` 是长订阅，不适用该 timeout；本阶段不做异步改造。
 - 定时对账：每 30 s。读序固定：先 `listBlocks` 取快照，再读 events 判 left；对每个候选成员查询 `process`（含 await）之后、判死前**再读一次** events。block 缺失只可能发生在 remove-role 的 `member_left` 落盘之后，第一次读即可识别；第二次读用于覆盖 process 查询期间到达、由 kill 引起的 `child_exited`（其 `member_left` 在第一次读之后才写入）。
 
@@ -294,24 +295,17 @@ crew roster                         # 查看成员与状态
 - 发消息和回答问题调用核心库，以 `from:"human"` 追加。
 - 中文输入法：用 Ink 8 的 `useCursor().setCursorPosition`，把真实光标放到 composer 的插入点（x 用 `string-width` 计算）。
 
-### 9.4 原型
+### 9.4 原型（已删除）
 
-`prototype/` 下是一次性代码，用来回答"布局与交互是否合适""Rex 事件能否驱动角色卡片"。不要把它当成实现的起点直接扩展：实现时按 §11 的模块重新组织，可以复用其中的组件写法。
+开发早期曾有一个一次性 TUI 原型目录，用来回答"布局与交互是否合适""Rex 事件能否驱动角色卡片"。实现按 §11 的模块重新组织后，原型已完成使命并已删除（D16，B8 批次），其验证结论保留如下。
 
-```
-cd prototype && bun install
-bun tui-proto.tsx                 # 模拟 mission，默认 crew pair（planner + executor）
-bun tui-proto.tsx --crew trio     # 模拟一个 3 角色的自定义 crew（后续扩展示例）
-bun tui-proto.tsx --rex <session> # 实时：把某个 Rex session 的每个 block 显示成卡片
-```
-
-已在 Rex 的 pane 里跑通：渲染、feed 自动跟随、`@` 补全、中文文本（经 `rex send` 输入）、`/a` 回答、`--rex` 模式收到实时 `program_status_changed`。**还没验证**：Rex.app 上真实输入法的候选框位置、`rex focus` 能否让 Rex.app 切到对应窗口、小于 24 行终端时的角色区（目前直接截断）。这三项是 M4 的验收项。
+原型曾在 Rex 的 pane 里跑通：渲染、feed 自动跟随、`@` 补全、中文文本（经 `rex send` 输入）、`/a` 回答、`--rex` 模式收到实时 `program_status_changed`。当时**未验证**的三项转入 M4 人工验收项：Rex.app 上真实输入法的候选框位置、`rex focus` 能否让 Rex.app 切到对应窗口、小于 24 行终端时的角色区。
 
 ## 10. CLI 参考
 
 ```
 crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]
-crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [-q|--json]
+crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
 crew mission ls | show <id> [--json] | stop <id> | attach <id>    # attach = rex focus 到已有 block，不重建 console
 crew mission add-role | remove-role <handle> --mission <id>       # 仅 human；remove-role 契约见下
 crew msg post | read | (同 §6)          # 在 mission 外使用需 --mission <id>；人默认以 human 身份发送

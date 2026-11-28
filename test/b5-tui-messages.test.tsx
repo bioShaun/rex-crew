@@ -71,8 +71,10 @@ async function withTempMissionFixture(
     rosterPath,
     eventsPath,
     daemonLockPath: path.join(testDir, 'daemon.lock'),
+    goalPath: path.join(testDir, 'goal.md'),
+    membersDir: path.join(testDir, 'members'),
+    artifactsDir: path.join(testDir, 'artifacts'),
     title: opts.title,
-    goal: '测试目标',
     cwd: testDir,
   };
 
@@ -115,7 +117,7 @@ describe('B5 TUI/消息小修 (#9, #11, #25, N8; D8, D9)', () => {
   describe('A. 状态事件不进 Feed (#25)', () => {
     it('inbox_read 事件（初始与追加）不进入 Feed', async () => {
       const fakeRex = new FakeRexAdapter();
-      const sessionRes = await fakeRex.newSession('sess-b5-inbox', { window: 'main' });
+      const sessionRes = await fakeRex.newSession('sess-b5-inbox', { window: 'main', command: ['bash'] });
 
       await withTempMissionFixture(
         'b5-inbox-read',
@@ -166,7 +168,7 @@ describe('B5 TUI/消息小修 (#9, #11, #25, N8; D8, D9)', () => {
 
     it('program_status_changed 不产生临时 feed 行，但成员卡片仍实时更新', async () => {
       const fakeRex = new FakeRexAdapter();
-      const sessionRes = await fakeRex.newSession('sess-b5-psc', { window: 'main' });
+      const sessionRes = await fakeRex.newSession('sess-b5-psc', { window: 'main', command: ['bash'] });
       const blockId = sessionRes.blockId;
 
       await withTempMissionFixture(
@@ -203,7 +205,7 @@ describe('B5 TUI/消息小修 (#9, #11, #25, N8; D8, D9)', () => {
 
     it('已 left 成员 block 的 program_status_changed 不产生临时 feed 行（#25 一并修复）', async () => {
       const fakeRex = new FakeRexAdapter();
-      const sessionRes = await fakeRex.newSession('sess-b5-left-psc', { window: 'main' });
+      const sessionRes = await fakeRex.newSession('sess-b5-left-psc', { window: 'main', command: ['bash'] });
       const blockId = sessionRes.blockId;
 
       await withTempMissionFixture(
@@ -247,7 +249,7 @@ describe('B5 TUI/消息小修 (#9, #11, #25, N8; D8, D9)', () => {
 
     it('delivery unsubmitted 告警仍然进入 Feed（防过度删除）', async () => {
       const fakeRex = new FakeRexAdapter();
-      const sessionRes = await fakeRex.newSession('sess-b5-unsub', { window: 'main' });
+      const sessionRes = await fakeRex.newSession('sess-b5-unsub', { window: 'main', command: ['bash'] });
 
       await withTempMissionFixture(
         'b5-unsub-feed',
@@ -665,14 +667,14 @@ describe('B5 TUI/消息小修 (#9, #11, #25, N8; D8, D9)', () => {
         const tuiBody = onSend.mock.calls[0][1];
         cleanup();
 
-        expect({ input, body: tuiBody, to: tuiTo }).toEqual({ input, body: cliBody, to: cliTo });
+        expect({ input, body: tuiBody, to: tuiTo }).toEqual({ input, body: cliBody!, to: cliTo! });
         expect(tuiTo).toEqual(to);
       }
     });
 
     it('MissionApp 端到端：composer 输入句首 mention 后写入的事件 body 已剥离', async () => {
       const fakeRex = new FakeRexAdapter();
-      const sessionRes = await fakeRex.newSession('sess-b5-e2e', { window: 'main' });
+      const sessionRes = await fakeRex.newSession('sess-b5-e2e', { window: 'main', command: ['bash'] });
 
       await withTempMissionFixture(
         'b5-e2e-strip',

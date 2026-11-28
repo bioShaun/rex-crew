@@ -568,6 +568,7 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
         role: '规划',
         runtime: 'pi',
         state: 'idle',
+        msg: '',
         unread: 0,
         delivery: 'idle',
       };
@@ -576,6 +577,7 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
         role: '实施',
         runtime: 'devin',
         state: 'working',
+        msg: '',
         unread: 0,
         delivery: 'idle',
         last: '刚刚',
@@ -973,8 +975,10 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
       rosterPath,
       eventsPath,
       daemonLockPath: path.join(testDir, 'daemon.lock'),
+      goalPath: path.join(testDir, 'goal.md'),
+      membersDir: path.join(testDir, 'members'),
+      artifactsDir: path.join(testDir, 'artifacts'),
       title: opts.title,
-      goal: '测试目标',
       cwd: testDir,
     };
 
@@ -1001,7 +1005,7 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
 
     it('无在线 app client 时 handleJump 返回错误信息并展示 toast 失败提示', async () => {
       const fakeRex = new FakeRexAdapter();
-      const { blockId } = await fakeRex.newSession('sess-jump', { window: 'main' });
+      const { blockId } = await fakeRex.newSession('sess-jump', { window: 'main', command: ['bash'] });
 
       await withTempMissionFixture(
         'tui-jump',
@@ -1232,7 +1236,7 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
   describe('15. B3/D18 Rex 生命周期事件降级与 left 渲染', () => {
     it('member_left 已提交但 roster 无 left 缓存时，MissionApp 卡片显示已离开', async () => {
       const fakeRex = new FakeRexAdapter();
-      const sessionRes = await fakeRex.newSession('sess-left-event', { window: 'main' });
+      const sessionRes = await fakeRex.newSession('sess-left-event', { window: 'main', command: ['bash'] });
 
       await withTempMissionFixture(
         'tui-left-event',
@@ -1269,7 +1273,7 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
 
     it('roster 只有 left 缓存、events 无 member_left 时，MissionApp 不把缓存当权威', async () => {
       const fakeRex = new FakeRexAdapter();
-      const sessionRes = await fakeRex.newSession('sess-left-cache-only', { window: 'main' });
+      const sessionRes = await fakeRex.newSession('sess-left-cache-only', { window: 'main', command: ['bash'] });
 
       await withTempMissionFixture(
         'tui-left-cache-only',
@@ -1307,7 +1311,7 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
       for (const wrapped of [true, false]) {
         it(`${eventName} ${wrapped ? 'session_event 包装' : '裸 block_event'}：清 live、卡片 unknown、不覆盖 daemon failed`, async () => {
           const fakeRex = new FakeRexAdapter();
-          const sessionRes = await fakeRex.newSession(`sess-${eventName}-${wrapped}`, { window: 'main' });
+          const sessionRes = await fakeRex.newSession(`sess-${eventName}-${wrapped}`, { window: 'main', command: ['bash'] });
           const blockId = sessionRes.blockId;
           const makeLifecycleEvent = () => {
             const bare =

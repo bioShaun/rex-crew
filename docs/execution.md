@@ -1,5 +1,7 @@
 # crew 实现执行手册
 
+> **历史文档**：本手册是 M1–M5 分派开发期的执行记录，里程碑已全部交付，本文不再更新，仅作历史参考。当前开发与测试约定见仓库根 `AGENTS.md`，行为契约见 `docs/design.md`。
+
 给负责安排 worker 的人（下称 Planner）用。契约是 `docs/design.md`，本手册只规定**怎么分派、怎么验收**，不重复设计内容。
 
 ## 0. 当前状态
@@ -20,7 +22,6 @@
 ```text
 你是实现者。仓库 /project/glx/agent/crew-pair-cli，契约是 docs/design.md（先完整读，§12 是你的验收标准）。
 设计文档与实现冲突或有缺口时：选最小且符合文档精神的做法，并在报告"偏离与疑问"里逐条列出；不要扩大范围。
-prototype/ 是一次性原型，只读，可参考写法，不要在其上扩展。
 不提交、不推送 git，不改 git config。
 
 本机规则：
@@ -86,7 +87,7 @@ Rex 安全边界：只创建、操作、kill 你自己创建的 session（标签
 ### M4 console
 
 ```text
-任务：实现 design.md §12 M4，以 prototype/tui-proto.tsx 的布局和交互为准，但按 §11 的模块重新组织（src/tui/**）。
+任务：实现 design.md §12 M4，以当时一次性原型的布局和交互为准，但按 §11 的模块重新组织（src/tui/**）。（注：原型目录已完成使命并删除，见 design §9.4。）
 依赖：ink@8.0.0、react@19.3.1、string-width@8.3.0（与原型一致）；组件测试库须满足 7 天规则。
 可写：src/tui/**、src/cli/**、src/core/**（仅补读取接口）、test/**、package.json、bun.lock、AGENTS.md。
 人工项（Rex.app 上的输入法候选框、Enter 跳转、24/50 行）由 Planner 或用户亲自做，worker 只需在报告里写好操作步骤。
@@ -104,7 +105,7 @@ Rex 安全边界：只创建、操作、kill 你自己创建的 session（标签
 
 每个里程碑都做：
 
-1. **冻结状态**：`git status --short`、`git diff --stat`，对照工单的"可写"范围；动了 `docs/design.md` 或 `prototype/` 即为越界。
+1. **冻结状态**：`git status --short`、`git diff --stat`，对照工单的"可写"范围；动了 `docs/design.md` 或当时的原型目录即为越界。
 2. **核对红灯**：打开 `.tmp-test/<里程碑>-red.txt`，确认失败原因是"缺行为"（断言不符、not implemented），而不是 SyntaxError、Cannot find module。缺这个文件就不验收。
 3. **亲自重跑**：`bun test`（经 package.json 的 test script，确保 TMPDIR 已指向 `.tmp-test`）。结果必须与 green 文件一致。
 4. **逐条对映射**：§12 的每条验收项都要有对应测试，并打开抽查 2–3 个，确认断言真的在测那条规则，不是空测试或只测了正常路径。

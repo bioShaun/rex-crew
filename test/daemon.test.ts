@@ -945,7 +945,7 @@ describe('Daemon投递与状态机制 (design.md §7, §12 M3)', () => {
         roles: new Map(),
         crews: new Map(),
         runtimes: {
-          pi: { command: 'bash', composer_rows: 2, queues_input_mid_turn: true },
+          pi: { command: 'bash', composer_rows: 2 },
           devin: { command: 'bash', composer_rows: 4 },
         },
       };

@@ -196,7 +196,7 @@ describe('Mission Lifecycle (§10, §12 M2)', () => {
     fs.mkdirSync(configDir, { recursive: true });
     fs.writeFileSync(
       path.join(configDir, 'runtimes.toml'),
-      '[pi]\ncommand = "bash"\ncomposer_rows = 7\nqueues_input_mid_turn = true\n'
+      '[pi]\ncommand = "bash"\ncomposer_rows = 7\n'
     );
 
     const res = await startMission(
@@ -213,7 +213,6 @@ describe('Mission Lifecycle (§10, §12 M2)', () => {
     const roster = JSON.parse(fs.readFileSync(res.context.rosterPath, 'utf-8'));
     const planner = roster.members.find((m: any) => m.handle === 'planner');
     expect(planner.composer_rows).toBe(7);
-    expect(planner.queues_input_mid_turn).toBe(true);
   });
 
 

@@ -1,3 +1,0 @@
-[install]
-# Only resolve versions published at least 7 days ago (seconds).
-minimumReleaseAge = 604800

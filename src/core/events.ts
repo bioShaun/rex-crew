@@ -141,6 +141,7 @@ export function appendEvent(
     const seq = lastSeq + 1;
     const ts = eventInit.ts || new Date().toISOString();
     const event: CrewEvent = {
+      type: eventInit.type,
       seq,
       ts,
       ...eventInit,

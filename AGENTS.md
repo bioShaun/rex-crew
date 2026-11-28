@@ -1,14 +1,18 @@
 # crew 开发与测试约定 (AGENTS.md)
 
-本项目是基于 Rex 的多 agent 协作控制台。M1 阶段交付核心库与成员侧命令，M2 阶段交付 Rex 适配层与 mission 生命周期，M3 阶段交付 daemon 状态与自动化消息投递，M4 阶段交付 console 控制台（Ink TUI：Feed、Roles、Composer、键盘交互与实时日志/Rex事件对接）。
+本项目是基于 Rex 的多 agent 协作控制台。里程碑 M1–M5 已全部交付：M1 核心库与成员侧命令、M2 Rex 适配层与 mission 生命周期、M3 daemon 状态与自动化消息投递、M4 console 控制台（Ink TUI：Feed、Roles、Composer、键盘交互与实时日志/Rex 事件对接）、M5 CLI 完善与打包。当前处于 review 后的清理批次阶段（B1–B8，见 `docs/review-decisions.md`）。
 
 ## 1. 关键命令
 
-- **运行测试**：
+- **运行测试**（`test` script 已先跑 `tsc --noEmit` 类型检查，再执行测试）：
   ```bash
-  bun test
-  # 或使用 package.json 定义的 script（强制设置 TMPDIR）
   bun run test
+  # 仅跑测试（跳过 typecheck）：
+  TMPDIR=$PWD/.tmp-test bun test
+  ```
+- **类型检查**：
+  ```bash
+  bun run typecheck
   ```
 - **CLI 入口**：
   ```bash

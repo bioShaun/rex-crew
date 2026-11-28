@@ -16,6 +16,38 @@ import {
 /** design §7.1：单次 rex 控制命令的最长阻塞时间；events 长订阅不适用。 */
 export const REX_COMMAND_TIMEOUT = 10_000;
 
+/**
+ * rex events 订阅断线重连退避（#21，design §7.1）：
+ * 首次 1s（与初版固定间隔一致），每次立即失败指数翻倍，封顶 30s；
+ * 连接存活 ≥10s 后的断线视为健康连接丢失，退避重置回 1s。
+ */
+export const REX_EVENTS_RECONNECT_INITIAL_MS = 1_000;
+export const REX_EVENTS_RECONNECT_MAX_MS = 30_000;
+export const REX_EVENTS_RECONNECT_RESET_AFTER_MS = 10_000;
+
+/**
+ * 订阅重连计时所需的最小时钟接口。与 daemon 的 Clock 结构兼容
+ * （rex 层不反向依赖 daemon 层）；生产默认用真实定时器，测试注入 FakeClock。
+ */
+export interface RexSubscriptionClock {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): any;
+  clearTimeout(id: any): void;
+}
+
+const systemSubscriptionClock: RexSubscriptionClock = {
+  now: () => Date.now(),
+  setTimeout: (cb, ms) => setTimeout(cb, ms),
+  clearTimeout: (id) => clearTimeout(id),
+};
+
+export interface CliRexAdapterOptions {
+  /** events 订阅重连计时；缺省用真实定时器 */
+  clock?: RexSubscriptionClock;
+  /** 子进程创建实现；缺省 node:child_process spawn。仅测试注入。 */
+  spawnImpl?: typeof spawn;
+}
+
 export function formatKillBlockArgs(session: string, blockId: string): string[] {
   return ['block', 'close', '-s', session, blockId];
 }
@@ -69,11 +101,19 @@ function extractOwner(raw: any): string | undefined {
 export class CliRexAdapter implements RexAdapter {
   private rexBin: string;
   private commandTimeout: number;
+  private subscriptionClock: RexSubscriptionClock;
+  private spawnImpl: typeof spawn;
   public lastFocusOutcome?: FocusOutcome;
 
-  constructor(rexBin = 'rex', commandTimeout = REX_COMMAND_TIMEOUT) {
+  constructor(
+    rexBin = 'rex',
+    commandTimeout = REX_COMMAND_TIMEOUT,
+    options: CliRexAdapterOptions = {}
+  ) {
     this.rexBin = rexBin;
     this.commandTimeout = commandTimeout;
+    this.subscriptionClock = options.clock || systemSubscriptionClock;
+    this.spawnImpl = options.spawnImpl || spawn;
   }
 
   private run(args: string[], input?: string): string {
@@ -353,13 +393,18 @@ export class CliRexAdapter implements RexAdapter {
     onEvent: (event: any) => void,
     onError?: (err: any) => void
   ): RexSubscription {
+    const clock = this.subscriptionClock;
     let killed = false;
     let child: ReturnType<typeof spawn> | null = null;
     let buf = '';
+    let reconnectAttempt = 0;
+    let reconnectTimer: any = null;
+    let spawnedAt = 0;
 
     const startProcess = () => {
       if (killed) return;
-      child = spawn(this.rexBin, ['events', '-s', session, '--json'], {
+      spawnedAt = clock.now();
+      child = this.spawnImpl(this.rexBin, ['events', '-s', session, '--json'], {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
@@ -387,10 +432,23 @@ export class CliRexAdapter implements RexAdapter {
       });
 
       child.on('exit', () => {
-        if (!killed) {
-          // 断线自动重连 (§7.1)
-          setTimeout(startProcess, 1000);
+        if (killed) return;
+        // 断线自动重连 (§7.1)，capped exponential backoff (#21)：
+        // rex server 不可达时 rex events 会立即退出，固定 1s 间隔的重连
+        // 会形成永不停止的热循环；改为 1s 起步指数翻倍、30s 封顶。
+        // 存活 ≥10s 的连接说明 rex 曾经正常工作，断线后从 1s 重新算起。
+        if (clock.now() - spawnedAt >= REX_EVENTS_RECONNECT_RESET_AFTER_MS) {
+          reconnectAttempt = 0;
         }
+        const delay = Math.min(
+          REX_EVENTS_RECONNECT_MAX_MS,
+          REX_EVENTS_RECONNECT_INITIAL_MS * 2 ** reconnectAttempt
+        );
+        reconnectAttempt++;
+        reconnectTimer = clock.setTimeout(() => {
+          reconnectTimer = null;
+          startProcess();
+        }, delay);
       });
     };
 
@@ -399,6 +457,10 @@ export class CliRexAdapter implements RexAdapter {
     return {
       unsubscribe: () => {
         killed = true;
+        if (reconnectTimer !== null) {
+          clock.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
         if (child) {
           child.kill('SIGTERM');
         }

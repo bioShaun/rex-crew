@@ -570,9 +570,9 @@ async function main() {
   md.push('');
   md.push('| 测量项 | median | mean | p95 | min | max | n |');
   md.push('|---|---|---|---|---|---|---|');
-  for (const [key, val] of Object.entries(results.measurements)) {
+  for (const [key, val] of Object.entries(results.measurements) as Array<[string, { stats?: Stats }]>) {
     if (!val.stats) continue;
-    const s = val.stats as Stats;
+    const s = val.stats;
     md.push(
       `| ${key} | ${s.median.toFixed(2)}ms | ${s.mean.toFixed(2)}ms | ${s.p95.toFixed(2)}ms | ${s.min.toFixed(2)}ms | ${s.max.toFixed(2)}ms | ${s.n} |`
     );

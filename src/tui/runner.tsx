@@ -172,7 +172,7 @@ export function MissionApp({
       rosterList.length > 0
         ? rosterList
         : events
-            .filter((e): e is Extract<CrewEvent, { type: 'member_joined' }> => e.type === 'member_joined')
+            .filter((e) => e.type === 'member_joined')
             .map((e) => ({
               handle: e.handle,
               role: e.role,

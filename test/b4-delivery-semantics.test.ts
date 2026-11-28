@@ -267,8 +267,8 @@ describe('B4 投递语义（D4/D5，design §7.3）', () => {
     fakeRex.sendKey = async (session: string, blockId: string | undefined, key: string) => {
       await originalSendKey(session, blockId, key);
       if (blockId === harness.executor.block_id && key === 'enter') {
-        fakeRex.setBlockProgramStatus(blockId, { records: [{ state: 'working' }] });
-        fakeRex.setBlockCapture(blockId, 'Running crew msg read...');
+        fakeRex.setBlockProgramStatus(blockId!, { records: [{ state: 'working' }] });
+        fakeRex.setBlockCapture(blockId!, 'Running crew msg read...');
       }
     };
 
@@ -398,8 +398,8 @@ describe('B4 投递语义（D4/D5，design §7.3）', () => {
     fakeRex.sendKey = async (session: string, blockId: string | undefined, key: string) => {
       await originalSendKey(session, blockId, key);
       if (blockId === harness.executor.block_id && key === 'enter') {
-        fakeRex.setBlockProgramStatus(blockId, { records: [{ state: 'working' }] });
-        fakeRex.setBlockCapture(blockId, 'Running crew msg read...');
+        fakeRex.setBlockProgramStatus(blockId!, { records: [{ state: 'working' }] });
+        fakeRex.setBlockCapture(blockId!, 'Running crew msg read...');
       }
     };
 
@@ -454,7 +454,7 @@ describe('B4 投递语义（D4/D5，design §7.3）', () => {
       await originalSendText(session, blockId, text);
       if (blockId === harness.executor.block_id) {
         // notice 留在 composer，促成第一次投递的 unsubmitted/leftover。
-        fakeRex.setBlockCapture(blockId, `> ${text}`);
+        fakeRex.setBlockCapture(blockId!, `> ${text}`);
       }
     };
 
@@ -466,8 +466,8 @@ describe('B4 投递语义（D4/D5，design §7.3）', () => {
         enterCount++;
         // 1=首次 submit，2=§7.3 内补发；第 3 次是 leftover 补回车，模拟此时终于提交。
         if (enterCount >= 3) {
-          fakeRex.setBlockProgramStatus(blockId, { records: [{ state: 'working' }] });
-          fakeRex.setBlockCapture(blockId, 'Processing crew msg read...');
+          fakeRex.setBlockProgramStatus(blockId!, { records: [{ state: 'working' }] });
+          fakeRex.setBlockCapture(blockId!, 'Processing crew msg read...');
         }
       }
     };
