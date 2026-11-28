@@ -133,7 +133,7 @@ command = "claude"
 ```
 <CREW_HOME>/missions/<mission-id>/      # mission-id = YYYYMMDD-HHMM-<slug>，沿用 rex-pair task-id 格式
   mission.json        # id、title、cwd、crew 快照、rex session id、created_at
-  roster.json         # 成员：handle、role、runtime、command、block_id、window_id、joined_seq
+  roster.json         # 成员：handle、role、runtime、command、block_id、window_id、joined_seq；left/left_seq/left_at 仅为缓存，是否 left 以 events 的 member_left 为准
   goal.md             # 人写的目标原文
   events.ndjson
   daemon.lock
@@ -196,7 +196,7 @@ crew roster                         # 查看成员与状态
 
 - 日志尾随：inotify（`fs.watch`）提示变化，加 500 ms 兜底读取；每批读完再统一计算各成员未读数（同一批里"读 A、收 B"不能丢 B 的唤醒）。
 - 成员状态：`rex events -s <session> --json` 中的 `program_status_changed`（§13 F2），断线自动重连；启动和重连时对每个成员 `rex block call ... program_status` 取一次快照。
-- 定时对账：每 30 s。
+- 定时对账：每 30 s。读序固定：先 `listBlocks` 取快照，再读 events 判 left；对每个候选成员查询 `process`（含 await）之后、判死前**再读一次** events。block 缺失只可能发生在 remove-role 的 `member_left` 落盘之后，第一次读即可识别；第二次读用于覆盖 process 查询期间到达、由 kill 引起的 `child_exited`（其 `member_left` 在第一次读之后才写入）。
 
 ### 7.2 就绪判定
 
@@ -205,8 +205,10 @@ crew roster                         # 查看成员与状态
 | `starting` | 刚启动，未见过 idle，且未超过 10 s 宽限加 2 s 安静 | 等 |
 | `busy` | Rex 状态 `working` | 等这一轮结束（**第一阶段所有 runtime 都只在空闲时投递**；Claude Code 忙时排队是后续优化） |
 | `leftover` | 我们上一条 notice 仍留在输入框里 | 不再敲新 notice；只允许补回车（§7.4） |
-| `ready` | Rex 状态 `idle`/`done`；或没有 Rex 状态的 runtime 输出安静 ≥ 3 s | 可以尝试投递 |
-| `gone` | block 不存在或进程已退出 | 保留积压，在 console 标红 |
+| `ready` | Rex 状态 `idle`/`done` | 可以尝试投递 |
+| `gone` | block 不存在，或有明确进程退出证据（`child_exited` 或 `process.last_exit` 非空） | 保留积压，在 console 标红，不再投递 |
+
+退出判定按以下优先级：以 `member_left` 事件为 left 的唯一提交点（remove-role 先写该事件，再关闭 block，最后写 roster 缓存），已 left 的成员不参与异常退出判定；否则 `child_exited`/`program_status_removed{reason:"child_exited"}`、`process.last_exit` 非空或 block 缺失 => `gone`/`failed`。block 仍存在但没有这些明确证据时，不得仅因 `program_status` 缺失、`records` 为空、或 keep-open block 中残留的 stale `idle`/`done`/`error` 而判死；未知/缺失状态也不是 `idle`。一旦收到 `child_exited` 或 `program_status_removed{reason:"child_exited"}`，成员立即进入 exit-suspected：stale 状态不得再用于 ready/补 enter/allIdle，但最终 `failed` 判定可延迟到 reconcile。`program_status` 查询失败同样使当前可用状态未知（可另存展示用 lastKnown），不得继续用旧状态投递或聚合。
 
 人在成员 pane 里打草稿：第一阶段无法观测，和 Runner 一样"未知不阻塞"。这一风险在 §13 记录。
 
@@ -240,13 +242,15 @@ crew roster                         # 查看成员与状态
 
 ### 8.1 成员状态来源（优先级）
 
-1. Rex `program_status`（已核实可用于 devin，且能报出 kimi-code 的 app 名；其余 runtime 待核实，§13 Q1）。
+**本阶段只支持会上报 Rex `program_status` 的 runtime。** 缺失或未知的 `program_status` 不算 `idle`，既不能作为投递 ready 证据，也不能计入 `settled` 所需的“全员空闲”。
+
+1. Rex `program_status`（已核实可用于 devin 与 pi，§13 F9）。
 2. crew 自己的 hook（后续）：给不报 Rex 状态的 runtime 配 `crew hook report working|idle`。
-3. 输出安静兜底。
+3. 输出安静兜底（后续设计项；本阶段不是受支持的 runtime 状态证据）。
 
 ### 8.2 mission 状态
 
-`needs_you`（有未回答的 question，或有成员在等审批）> `failed`（成员进程异常退出）> `working`（有成员 busy 或有未读积压）> `settled`（全员空闲满 30 s，且无未读、无待答问题）> `ended`（没有成员在运行）。daemon 在状态变化时写 `mission_state`，console 在标题栏显示。
+`needs_you`（有未回答的 question，或有成员 Rex 状态为 `needs_you`/在等审批）> `failed`（成员进程异常退出）> `working`（有成员 busy 或有未读积压）> `settled`（全员明确 `idle`/`done` 满 30 s，且无未读、无待答问题）> `ended`（没有成员在运行）。left 成员（以 `member_left` 为准）不参与当前 mission 聚合；`ended` 只表示没有在册成员在运行，不保证已 left 成员的 block 已关闭；尤其非退出证据的 transient runtime `failed` 不得阻止 all-left `ended`。daemon 在状态变化时写 `mission_state`，console 在标题栏显示；console 尚未读到任何 `mission_state` 时显示 `STARTING`。
 
 ## 9. console（TUI）
 
@@ -305,6 +309,7 @@ bun tui-proto.tsx --rex <session> # 实时：把某个 Rex session 的每个 blo
 crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]
 crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [-q|--json]
 crew mission ls | show <id> [--json] | stop <id> | attach <id>    # attach = rex focus 到已有 block，不重建 console
+crew mission add-role | remove-role <handle> --mission <id>       # 仅 human；remove-role 契约见下
 crew msg post | read | (同 §6)          # 在 mission 外使用需 --mission <id>；人默认以 human 身份发送
 crew ask | answer <qid> <n> [--note t]
 crew brief | roster
@@ -315,6 +320,8 @@ crew tui <mission>
 ```
 
 退出码沿用 Runner：`0` 成功；`1` 被拒绝或运行错误；`2` 用法或引用错误；`3` Rex server 不可达。
+
+`remove-role` 契约：① 校验成员存在且 events 中无 `member_left` → ② 追加 `member_left`（唯一提交点）→ ③ 重读 roster 并写目标成员的 `left` 缓存 → ④ 尽力关闭 block。提交后不回滚。④ 报 block/session not found（如已失败成员）视为成功，退出码 0；Rex 不可达退出码 3、其他错误退出码 1，两者均在 stderr 提示“成员已移出 mission，但 block `<id>` 可能仍存活”并给出 `rex block close -s <session> <id>`。因此 `remove-role` 的退出码 3 表示“已提交，block 可能仍存活”，而非“什么都没变”。已 left 的成员再次 remove 退出码 1，并附同样的 block 提示。读取方（`crew roster`、`mission show`、`msg post --to`、add-role brief）判定 left 均以 events 为准。
 
 裸 `crew` 是当前工作区的快速入口：若该工作区已有 active mission，则直接 focus 最新一个的 console，避免重复拉起（若 console 已退出，`attach` 和裸 `crew` 只会 focus 已存在的 block，不会重建 console，需要手动 `crew tui <id>`）；否则用默认 `pair` 立即创建 mission 并 focus 它的 console。未显式给出 goal 时，goal 写明“以 human 在 console 中发送的第一条任务消息为准”，因此人不需要先拼一串启动参数，直接在 console composer 里输入任务即可。带 `--crew`/`--title`/`--goal`/`--goal-file` 或 `--new` 时总是创建新 mission。
 
