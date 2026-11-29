@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="700" viewBox="0 0 1120 700" role="img" aria-labelledby="title desc">
+  <title id="title">crew mission architecture</title>
+  <desc id="desc">Logical architecture of a crew mission: a human uses the console TUI, members and daemon run as Rex blocks, and coordination flows through the mission event log.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowPurple" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"/>
+    </marker>
+    <style>
+      .sans { font-family: "Noto Sans CJK SC", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: "Noto Sans Mono CJK SC", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+      .title { font-size: 28px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 15px; fill: #64748b; }
+      .laneTitle { font-size: 15px; font-weight: 700; fill: #334155; letter-spacing: 0.25px; }
+      .boxTitle { font-size: 17px; font-weight: 700; fill: #0f172a; }
+      .boxText { font-size: 13px; fill: #475569; }
+      .tiny { font-size: 11.5px; }
+      .lane { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .session { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.7; stroke-dasharray: 8 6; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }
+      .boxBlue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.7; }
+      .boxGreen { fill: #ecfdf5; stroke: #059669; stroke-width: 1.7; }
+      .boxPurple { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.7; }
+      .boxAmber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.7; }
+      .flow { stroke: #475569; stroke-width: 2; fill: none; }
+      .flowBlue { stroke: #2563eb; stroke-width: 2.2; fill: none; }
+      .flowGreen { stroke: #059669; stroke-width: 2.2; fill: none; }
+      .flowPurple { stroke: #7c3aed; stroke-width: 2.2; fill: none; }
+      .flowLabel { font-size: 12px; font-weight: 600; fill: #334155; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="700" fill="#f8fafc"/>
+  <rect x="24" y="24" width="1072" height="652" rx="24" fill="#ffffff" stroke="#e2e8f0"/>
+
+  <text x="56" y="72" class="sans title">crew mission architecture / crew 任务架构</text>
+  <text x="56" y="98" class="sans subtitle">one mission = one Rex session + one mission directory + one daemon + N member agents</text>
+  <text x="56" y="120" class="sans subtitle">一次 mission = 一个 Rex session + 一个 mission 目录 + 一个 daemon + N 个成员 agent</text>
+
+  <!-- Column headings -->
+  <text x="56" y="160" class="sans laneTitle">HUMAN INTERFACE / 人机接口</text>
+  <text x="370" y="160" class="sans laneTitle">MISSION DATA / mission 数据</text>
+  <text x="730" y="160" class="sans laneTitle">REX RUNTIME / Rex 运行侧</text>
+
+  <!-- Human -->
+  <rect x="56" y="180" width="250" height="100" rx="16" class="boxAmber"/>
+  <text x="82" y="212" class="sans boxTitle">Human / 人</text>
+  <text x="82" y="238" class="sans boxText">observe · answer · send goal</text>
+  <text x="82" y="260" class="sans boxText">观察 · 回答 · 发送任务</text>
+
+  <!-- Human to console -->
+  <path d="M 181 280 L 181 331" class="flow" marker-end="url(#arrow)"/>
+  <text x="198" y="311" class="sans flowLabel">keyboard / screen</text>
+
+  <!-- Console -->
+  <rect x="56" y="335" width="250" height="145" rx="16" class="boxBlue"/>
+  <text x="82" y="367" class="sans boxTitle">Console TUI / 控制台</text>
+  <text x="82" y="392" class="sans boxText">Feed · Roles · Composer</text>
+  <text x="82" y="414" class="sans boxText">focus jump / 焦点跳转</text>
+  <text x="82" y="444" class="mono boxText">crew tui &lt;mission&gt;</text>
+  <text x="82" y="466" class="sans boxText tiny">runs as the console block</text>
+
+  <!-- Mission data lane -->
+  <rect x="370" y="180" width="300" height="340" rx="18" class="lane"/>
+  <text x="394" y="212" class="sans laneTitle">Mission directory / mission 目录</text>
+
+  <rect x="394" y="235" width="252" height="100" rx="14" class="boxGreen"/>
+  <text x="418" y="267" class="mono boxTitle">events.ndjson</text>
+  <text x="418" y="292" class="sans boxText">single source of truth</text>
+  <text x="418" y="314" class="sans boxText">唯一事实来源</text>
+
+  <text x="394" y="372" class="mono boxText">mission.json · roster.json</text>
+  <text x="394" y="396" class="mono boxText">goal.md · artifacts/</text>
+  <text x="394" y="420" class="mono boxText">members/&lt;handle&gt;/brief.md</text>
+  <text x="394" y="452" class="sans boxText">append-only NDJSON + flock</text>
+  <text x="394" y="474" class="sans boxText">事件追加写、收件箱由日志投影</text>
+  <text x="394" y="496" class="sans boxText tiny">seq is the event id / seq 即事件 id</text>
+
+  <!-- Rex session lane -->
+  <rect x="730" y="180" width="334" height="340" rx="18" class="session"/>
+  <text x="754" y="212" class="sans laneTitle">Rex session: <tspan class="mono">crew-&lt;mission-id&gt;</tspan></text>
+
+  <!-- Daemon -->
+  <rect x="754" y="235" width="286" height="92" rx="14" class="boxPurple"/>
+  <text x="778" y="267" class="sans boxTitle">crewd / 投递守护进程</text>
+  <text x="778" y="291" class="sans boxText">tails events · watches program status</text>
+  <text x="778" y="313" class="mono boxText tiny">rex send · rex send-key enter</text>
+
+  <!-- Member group -->
+  <rect x="754" y="360" width="286" height="130" rx="14" class="box"/>
+  <text x="778" y="390" class="sans boxTitle">member blocks × N / 成员 blocks</text>
+
+  <rect x="778" y="408" width="118" height="34" rx="10" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="806" y="430" class="mono boxText">planner</text>
+  <rect x="908" y="408" width="118" height="34" rx="10" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="934" y="430" class="mono boxText">executor</text>
+
+  <text x="778" y="464" class="sans boxText tiny">runtime command + role prompt</text>
+  <text x="778" y="482" class="mono boxText tiny">crew msg read/post · crew ask</text>
+
+  <!-- Console <-> event log -->
+  <path d="M 306 405 L 366 405" class="flowBlue" marker-end="url(#arrowBlue)"/>
+  <path d="M 370 438 L 310 438" class="flowBlue" marker-end="url(#arrowBlue)"/>
+  <text x="315" y="393" class="sans flowLabel">write</text>
+  <text x="318" y="459" class="sans flowLabel">read</text>
+
+  <!-- Mission data <-> daemon -->
+  <path d="M 670 255 L 750 255" class="flowGreen" marker-end="url(#arrowGreen)"/>
+  <text x="674" y="244" class="sans flowLabel">tail / project inbox</text>
+  <path d="M 754 303 L 674 303" class="flowBlue" marker-end="url(#arrowBlue)"/>
+  <text x="674" y="322" class="sans flowLabel">write status events</text>
+
+  <!-- Daemon <-> members -->
+  <path d="M 880 327 L 880 356" class="flowPurple" marker-end="url(#arrowPurple)"/>
+  <path d="M 922 356 L 922 331" class="flowGreen" marker-end="url(#arrowGreen)"/>
+  <text x="938" y="344" class="sans flowLabel">notice ↓ · status ↑</text>
+
+  <!-- Members <-> event log -->
+  <path d="M 754 414 L 674 414" class="flowBlue" marker-end="url(#arrowBlue)"/>
+  <text x="674" y="404" class="sans flowLabel">post / ask</text>
+  <path d="M 670 452 L 750 452" class="flowBlue" marker-end="url(#arrowBlue)"/>
+  <text x="674" y="476" class="sans flowLabel">read / acknowledge</text>
+
+  <!-- Footnote and legend -->
+  <rect x="56" y="550" width="1008" height="88" rx="14" fill="#f1f5f9"/>
+  <text x="82" y="577" class="sans boxText">Logical flow view. Physically, console, crewd, and member blocks all run in the same Rex session; mission data is shared through the filesystem.</text>
+  <text x="82" y="599" class="sans boxText">逻辑流向图。物理上 console、crewd 和成员 blocks 都运行在同一个 Rex session 中；mission 数据通过文件系统共享。</text>
+
+  <circle cx="86" cy="623" r="5" fill="#2563eb"/>
+  <text x="100" y="628" class="sans boxText tiny">event log coordination / 事件日志协作</text>
+  <circle cx="326" cy="623" r="5" fill="#059669"/>
+  <text x="340" y="628" class="sans boxText tiny">status observation / 状态观测</text>
+  <circle cx="522" cy="623" r="5" fill="#7c3aed"/>
+  <text x="536" y="628" class="sans boxText tiny">automatic delivery / 自动投递</text>
+  <circle cx="714" cy="623" r="5" fill="#475569"/>
+  <text x="728" y="628" class="sans boxText tiny">human interaction / 人机交互</text>
+</svg>
