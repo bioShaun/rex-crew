@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 
 export type MouseAction = 'press' | 'release' | 'wheel_up' | 'wheel_down' | 'move';
 export type MouseButton = 'left' | 'middle' | 'right' | 'none';
@@ -102,6 +103,7 @@ export function createMouseStdinWrapper(
   const passThrough = new PassThrough();
   const ptProxy = passThrough as PassThrough & TtyReadableStream;
   const mouseEmitter = new EventEmitter();
+  const decoder = new StringDecoder('utf8');
 
   // 挂载/代理 ReadStream 特有方法供 Ink 8 识别
   Object.defineProperty(passThrough, 'isTTY', {
@@ -254,7 +256,10 @@ export function createMouseStdinWrapper(
   };
 
   const onData = (chunk: Buffer | string) => {
-    pending += typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
+    // An already-decoded string cannot continue an unfinished byte sequence.
+    const text = typeof chunk === 'string' ? decoder.end() + chunk : decoder.write(chunk);
+    if (!text) return;
+    pending += text;
     processPending();
   };
 
@@ -263,6 +268,7 @@ export function createMouseStdinWrapper(
   const cleanup = () => {
     clearTimer();
     sourceStdin.off('data', onData);
+    decoder.end(); // Discard unfinished UTF-8, like unfinished escape sequences.
     passThrough.end();
   };
 

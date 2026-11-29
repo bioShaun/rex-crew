@@ -57,18 +57,24 @@ export function MissionApp({
   onToggleMouse,
   onBell,
 }: MissionAppProps) {
-  const adapter = useRef<RexAdapter>(rex || new CliRexAdapter()).current;
+  // Capture the mount snapshot once; subsequent snapshot reads belong to the watcher.
+  const [initial] = useState(() => {
+    const adapter: RexAdapter = rex || new CliRexAdapter();
+    let missionData;
+    try {
+      missionData = JSON.parse(fs.readFileSync(context.missionJsonPath, 'utf-8'));
+    } catch {
+      missionData = {};
+    }
 
-  // Read initial mission.json & roster.json
-  const missionData = useRef(
-    (() => {
-      try {
-        return JSON.parse(fs.readFileSync(context.missionJsonPath, 'utf-8'));
-      } catch {
-        return {};
-      }
-    })()
-  ).current;
+    const initialEventsSig = getFileSignature(context.eventsPath);
+    const initialRoster = readRosterFile(context.rosterPath);
+    const initialRosterSig = getFileSignature(context.rosterPath);
+    const initialEvents = readEvents(context.eventsPath);
+    const initialMissionState: string | undefined = initialEvents.findLast((e) => e.type === 'mission_state')?.state;
+    return { adapter, missionData, initialEventsSig, initialRoster, initialRosterSig, initialEvents, initialMissionState };
+  });
+  const { adapter, missionData, initialEventsSig, initialRoster, initialRosterSig, initialEvents, initialMissionState } = initial;
 
   const rexSessionId = missionData.rex_session_id || `crew-${context.id}`;
 
@@ -76,20 +82,8 @@ export function MissionApp({
   const questionMap = useRef<Map<number, FeedItem>>(new Map());
   const liveStatusRef = useRef<Map<string, { state?: RunState; msg?: string; runtime?: string }>>(new Map());
 
-  const initialEventsSig = useRef<string>(getFileSignature(context.eventsPath)).current;
-  const initialRoster = useRef<any[]>(readRosterFile(context.rosterPath)).current;
-  const initialRosterSig = useRef<string>(getFileSignature(context.rosterPath)).current;
-  const initialEvents = useRef<CrewEvent[]>(readEvents(context.eventsPath)).current;
-  const lastMissionStateRef = useRef<string | undefined>(
-    (() => {
-      for (let i = initialEvents.length - 1; i >= 0; i--) {
-        const e = initialEvents[i];
-        if (e.type === 'mission_state') return e.state;
-      }
-      return undefined;
-    })()
-  );
-  const [missionState, setMissionState] = useState<string | undefined>(lastMissionStateRef.current);
+  const lastMissionStateRef = useRef(initialMissionState);
+  const [missionState, setMissionState] = useState(initialMissionState);
 
   // Function to convert raw events into feed items and update state
   // #25：inbox_read 等信号事件不进 Feed（避免状态行刷屏）；未读数仍由

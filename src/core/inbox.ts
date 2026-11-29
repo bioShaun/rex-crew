@@ -38,11 +38,14 @@ export function projectInbox(
       questionMap.set(event.seq, event as QuestionEvent);
     } else if (event.type === 'inbox_read') {
       const readEvent = event as InboxReadEvent;
-      if (readEvent.from === handle && typeof readEvent.up_to === 'number') {
-        // §5.3: 已读水位只前进不后退；重复、过期或非法的 up_to 忽略
-        if (readEvent.up_to > currentWatermark) {
-          currentWatermark = readEvent.up_to;
-        }
+      // §5.3: 只确认读记录之前的事件，且已读水位只前进不后退
+      if (
+        readEvent.from === handle &&
+        Number.isSafeInteger(readEvent.up_to) &&
+        readEvent.up_to < readEvent.seq &&
+        readEvent.up_to > currentWatermark
+      ) {
+        currentWatermark = readEvent.up_to;
       }
     }
   }

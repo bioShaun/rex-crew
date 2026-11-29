@@ -279,7 +279,7 @@ export function findMission(options?: {
   missionId?: string;
   crewHome?: string;
   cwd?: string;
-}): MissionContext {
+}): MissionContext & { rexSessionId: string } {
   const callerCwd = options?.cwd || process.cwd();
   const crewHome = options?.crewHome || process.env.CREW_HOME || path.join(callerCwd, '.crew');
   const missionsDir = path.join(crewHome, 'missions');
@@ -305,6 +305,7 @@ export function findMission(options?: {
   const missionJsonPath = path.join(missionDir, 'mission.json');
   let title = id;
   let missionCwd: string | undefined;
+  let rexSessionId = '';
   if (fs.existsSync(missionJsonPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(missionJsonPath, 'utf-8'));
@@ -312,6 +313,7 @@ export function findMission(options?: {
       if (typeof parsed.cwd === 'string' && parsed.cwd.length > 0) {
         missionCwd = parsed.cwd;
       }
+      if (typeof parsed.rex_session_id === 'string') rexSessionId = parsed.rex_session_id;
     } catch {}
   }
 
@@ -322,6 +324,7 @@ export function findMission(options?: {
     // 通过共享 CREW_HOME 操作该 mission；add-role/daemon/TUI 都依赖这个
     // cwd 做配置查找和 Rex block 启动目录。
     cwd: missionCwd || callerCwd,
+    rexSessionId,
     missionDir,
     eventsPath: path.join(missionDir, 'events.ndjson'),
     rosterPath: path.join(missionDir, 'roster.json'),
@@ -380,7 +383,6 @@ export async function startMission(
   const sessionLabel = `crew-${id}`;
 
   let sessionRes: NewSessionResult | undefined;
-  let sessionStarted = false;
   try {
     // 3. rex new crew-<id> --window console -c <cwd> -- <crewCommand> tui <id>
     //    编译模式下 crewCommand 为 process.execPath 绝对路径，不依赖 PATH 查找
@@ -394,10 +396,10 @@ export async function startMission(
       },
       command: [bootstrap.crewCommand, 'tui', id],
     });
-    sessionStarted = true;
+    const sessionTarget = sessionRes.sessionId || sessionLabel;
 
     // 4. rex run -s <session> --label crewd --focus=false -- <crewCommand> daemon <id>
-    await rex.runBlock(sessionLabel, {
+    await rex.runBlock(sessionTarget, {
       label: 'crewd',
       focus: false,
       cwd,
@@ -414,7 +416,7 @@ export async function startMission(
     for (const m of resolvedCrew.members) {
       const env = buildMemberBlockEnv(crewHome, id, m.handle, bootstrap);
 
-      const blockRes = await rex.runBlock(sessionLabel, {
+      const blockRes = await rex.runBlock(sessionTarget, {
         label: m.handle,
         focus: false,
         cwd,
@@ -452,9 +454,9 @@ export async function startMission(
     writeJsonAtomic(context.missionJsonPath, missionJson);
 
   } catch (err) {
-    if (sessionStarted) {
+    if (sessionRes) {
       try {
-        await rex.killSession(sessionLabel);
+        await rex.killSession(sessionRes.sessionId || sessionLabel);
       } catch {}
     }
     // D11/#17：mission start 失败不保留半成品 mission。context 只有在本函数
@@ -494,15 +496,14 @@ export async function listMissions(options?: {
   const crewHome = options?.crewHome || process.env.CREW_HOME || path.join(cwd, '.crew');
   const missionsDir = path.join(crewHome, 'missions');
 
-  let activeSessions: Set<string> | undefined;
+  let activeSessions: { ids: Set<string>; labels: Set<string> } | undefined;
   if (options?.rex) {
     try {
       const list = await options.rex.listSessions();
-      activeSessions = new Set();
-      for (const s of list) {
-        activeSessions.add(s.sessionId);
-        activeSessions.add(s.label);
-      }
+      activeSessions = {
+        ids: new Set(list.map((s) => s.sessionId)),
+        labels: new Set(list.map((s) => s.label)),
+      };
     } catch (err) {
       options?.onRexError?.(err);
     }
@@ -522,12 +523,12 @@ export async function listMissions(options?: {
 
     try {
       const data = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
+      const rexSessionId = data.rex_session_id || '';
       let status: 'active' | 'ended' | 'unknown' = 'unknown';
       if (activeSessions) {
-        const sessionLabel = `crew-${id}`;
-        const isActive =
-          activeSessions.has(sessionLabel) ||
-          (data.rex_session_id && activeSessions.has(data.rex_session_id));
+        const isActive = rexSessionId
+          ? activeSessions.ids.has(rexSessionId)
+          : activeSessions.labels.has(`crew-${id}`);
         status = isActive ? 'active' : 'ended';
       }
 
@@ -537,7 +538,7 @@ export async function listMissions(options?: {
         cwd: data.cwd || cwd,
         crew: data.crew?.name || '',
         createdAt: data.created_at || '',
-        rexSessionId: data.rex_session_id || '',
+        rexSessionId,
         status,
       });
     } catch {}
@@ -596,7 +597,9 @@ export async function showMission(
     try {
       const list = await options.rex.listSessions();
       const active = list.some(
-        (s) => s.label === `crew-${ctx.id}` || s.sessionId === missionData.rex_session_id
+        (s) => missionData.rex_session_id
+          ? s.sessionId === missionData.rex_session_id
+          : s.label === `crew-${ctx.id}`
       );
       status = active ? 'active' : 'ended';
     } catch (err) {
@@ -649,8 +652,7 @@ export async function stopMission(
     cwd: options?.cwd,
   });
 
-  const sessionLabel = `crew-${ctx.id}`;
-  await rex.killSession(sessionLabel);
+  await rex.killSession(ctx.rexSessionId || `crew-${ctx.id}`);
 }
 
 export async function attachMission(
@@ -664,13 +666,13 @@ export async function attachMission(
     cwd: options?.cwd,
   });
 
-  const sessionLabel = `crew-${ctx.id}`;
-  const blocks = await rex.listBlocks(sessionLabel);
+  const sessionTarget = ctx.rexSessionId || `crew-${ctx.id}`;
+  const blocks = await rex.listBlocks(sessionTarget);
   const consoleBlock = blocks.find((b) => b.label === 'console') || blocks[0];
   if (consoleBlock) {
-    await rex.focus(sessionLabel, consoleBlock.blockId);
+    await rex.focus(sessionTarget, consoleBlock.blockId);
   } else {
-    await rex.focus(sessionLabel);
+    await rex.focus(sessionTarget);
   }
 }
 
@@ -917,23 +919,23 @@ function latestMemberLeftEvent(events: CrewEvent[], handle: string): CrewEvent |
   return undefined;
 }
 
-function formatManualKillBlockCommand(sessionLabel: string, blockId: string): string {
-  return `rex ${formatKillBlockArgs(sessionLabel, blockId).join(' ')}`;
+function formatManualKillBlockCommand(sessionTarget: string, blockId: string): string {
+  return `rex ${formatKillBlockArgs(sessionTarget, blockId).join(' ')}`;
 }
 
-function removedMemberBlockWarning(sessionLabel: string, blockId: string): string {
-  return `成员已移出 mission，但 block \`${blockId}\` 可能仍存活；如需手动关闭，请运行：${formatManualKillBlockCommand(sessionLabel, blockId)}`;
+function removedMemberBlockWarning(sessionTarget: string, blockId: string): string {
+  return `成员已移出 mission，但 block \`${blockId}\` 可能仍存活；如需手动关闭，请运行：${formatManualKillBlockCommand(sessionTarget, blockId)}`;
 }
 
 function removeRoleCommittedError(
-  sessionLabel: string,
+  sessionTarget: string,
   blockId: string,
   exitCode: number,
   err: unknown
 ): CrewCliError {
   const detail = err instanceof Error && err.message ? `关闭 block 失败：${err.message}\n` : '';
   return new CrewCliError(
-    `${detail}${removedMemberBlockWarning(sessionLabel, blockId)}`,
+    `${detail}${removedMemberBlockWarning(sessionTarget, blockId)}`,
     exitCode
   );
 }
@@ -1124,11 +1126,11 @@ export async function addRoleToMission(
   fs.writeFileSync(briefPath, briefContent);
 
   // 启动 Rex block
-  const sessionLabel = `crew-${ctx.id}`;
+  const sessionTarget = missionData.rex_session_id || `crew-${ctx.id}`;
   const crewHome = options.crewHome || process.env.CREW_HOME || path.dirname(path.dirname(ctx.missionDir));
   let runResult;
   try {
-    runResult = await rex.runBlock(sessionLabel, {
+    runResult = await rex.runBlock(sessionTarget, {
       label: resolved.handle,
       focus: false,
       cwd: ctx.cwd,
@@ -1226,11 +1228,11 @@ export async function removeRoleFromMission(
     throw new CrewCliError(`Member "${options.handle}" not found in mission`, 2);
   }
 
-  const sessionLabel = `crew-${ctx.id}`;
+  const sessionTarget = ctx.rexSessionId || `crew-${ctx.id}`;
   const blockId = member.block_id || '';
   if (latestMemberLeftEvent(events, options.handle)) {
     throw new CrewCliError(
-      `Member "${options.handle}" has already left the mission.\n${removedMemberBlockWarning(sessionLabel, blockId)}`,
+      `Member "${options.handle}" has already left the mission.\n${removedMemberBlockWarning(sessionTarget, blockId)}`,
       1
     );
   }
@@ -1259,7 +1261,7 @@ export async function removeRoleFromMission(
 
   if (blockId) {
     try {
-      await rex.killBlock(sessionLabel, blockId);
+      await rex.killBlock(sessionTarget, blockId);
     } catch (err: any) {
       if (isKillBlockTargetNotFound(err)) {
         return {
@@ -1270,7 +1272,7 @@ export async function removeRoleFromMission(
         };
       }
       const exitCode = err?.exitCode === 3 || err?.code === 3 ? 3 : 1;
-      throw removeRoleCommittedError(sessionLabel, blockId, exitCode, err);
+      throw removeRoleCommittedError(sessionTarget, blockId, exitCode, err);
     }
   }
 

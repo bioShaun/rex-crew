@@ -149,8 +149,8 @@ command = "claude"
 ```
 
 - `seq`：在持有排他 flock 的情况下读取最后一条完整行得到 `last.seq + 1`，严格递增，同时用作事件 id。
-- 写入：`flock(LOCK_EX)` → 修复残缺尾行（截断到最后一个 `\n`）→ 写一行 → 解锁。不要求 fsync。
-- 读取：跳过畸形的完整行（记录诊断信息）；残缺尾行等补全。
+- 写入：`flock(LOCK_EX)` → 修复残缺尾行（截断到最后一个 `\n`）→ 写完整行及终止换行符 → 解锁。不要求 fsync。
+- 读取：跳过畸形的完整行；只读取以 `\n` 终止的记录，即使尾段是合法 JSON 也等行写完整。
 
 | type | 关键字段 | 进收件箱 |
 |---|---|---|
@@ -168,9 +168,9 @@ command = "claude"
 
 - 显式 `--to` 优先；否则文本开头连续的 `@handle`（可带 `:` 或 `,`）定址；都没有就是广播。句中的 `@` 不算定址。未知 handle 报错。写入事件的 `body`：仅当收件人来自句首 `@mention` 时剥离这些 mention（剥离后为空则拒绝发送），显式 `--to` 保持原文；CLI 与 TUI 共用同一定址实现，同一输入写出相同 body。
 - 收件箱 = 其他人发出、`to` 为空或包含自己的 `message`/`answer`。**自己发的广播不进自己的收件箱。** 中途加入的成员从 `joined_seq` 之后算起。
-- `crew msg read`：打印未读，再附最多 10 行"其他成员间往来"摘要；flush 成功后追加 `inbox_read{up_to: 本次打印的最后一条收件 seq}`。读取过程中新到的消息不算已读。
+- `crew msg read`：打印未读，再附最多 10 行"其他成员间往来"摘要；stdout 写入回调确认成功后（只表示已交给 stdout）追加 `inbox_read{up_to: 本次打印的最后一条收件 seq}`；写失败时退出 1，不确认。读取过程中新到的消息不算已读。
 - `--all`：打印加入以来全部 crew 消息，同样只确认已打印的收件。`--since` / `--from` 只用于查看，**不确认**。
-- 已读水位只前进不后退；重复、过期或非法的 `up_to` 忽略。
+- 已读水位只前进不后退；`up_to` 必须是早于该 `inbox_read.seq` 的安全整数。重复、过期或非法的水位忽略。
 
 ## 6. 成员侧协议
 
@@ -198,7 +198,7 @@ crew roster                         # 查看成员与状态
 - 日志尾随：inotify（`fs.watch`）提示变化，加 500 ms 兜底读取；每批读完再统一计算各成员未读数（同一批里"读 A、收 B"不能丢 B 的唤醒）。
 - 成员状态：`rex events -s <session> --json` 中的 `program_status_changed`（§13 F2），断线自动重连，重连等待为 capped exponential backoff（首次 1 s，连续立即失败指数翻倍、封顶 30 s；连接存活 ≥10 s 后断开则重置回 1 s），计时走注入的 Clock；启动和重连时对每个成员 `rex block call ... program_status` 取一次快照。
 - Rex 控制命令（`spawnSync` 实现的单次调用）统一使用 10 s 的 `REX_COMMAND_TIMEOUT`，避免 rex 卡住时无限冻结 daemon。`rex events` 是长订阅，不适用该 timeout；本阶段不做异步改造。
-- 定时对账：每 30 s。读序固定：先 `listBlocks` 取快照，再读 events 判 left；对每个候选成员查询 `process`（含 await）之后、判死前**再读一次** events。block 缺失只可能发生在 remove-role 的 `member_left` 落盘之后，第一次读即可识别；第二次读用于覆盖 process 查询期间到达、由 kill 引起的 `child_exited`（其 `member_left` 在第一次读之后才写入）。
+- 定时对账：每 30 s。先记录本轮请求前已知的 block ID，再 `listBlocks` 取快照，随后读 events 判 left。只有请求前已知、且快照中缺失的 block 才能以缺失判死；快照中存在的候选（包括请求期间得知的成员）仍查询 `process`。查询之后、判死前**再读一次** events，覆盖 `await` 期间写入 `member_left` 后才关闭 block 的情况。
 
 ### 7.2 就绪判定
 
@@ -322,7 +322,9 @@ crew tui <mission>
 
 CLI 只保留简单命令形式：mission 操作直接使用 `crew start/ls/show/stop/attach/feed/add-role/remove-role`，crew 模板操作使用 `crew templates`、`crew template <name>`、`crew check <name>`。旧的 `crew mission ...` 与 `crew crew ...` 命令组已移除，不再作为兼容入口。`attach` 表示 rex focus 到已有 block，不重建 console。
 
-退出码沿用 Runner：`0` 成功；`1` 被拒绝或运行错误；`2` 用法或引用错误；`3` Rex server 不可达。
+退出码沿用 Runner：`0` 成功；`1` 被拒绝或运行错误；`2` 用法或引用错误；`3` Rex server 不可达。`crew stop` / `crew attach` 要求非空的显式 mission ID，不会把空参数解释为当前或最新 mission。
+
+已有 `rex_session_id` 的 mission 以该 ID 查询状态和定位 Rex 会话，不因该 ID 已结束而回退到同名标签。仅无 session ID 的初始化阶段或旧记录仍使用 `crew-<id>` 标签。
 
 `remove-role` 契约：① 校验成员存在且 events 中无 `member_left` → ② 追加 `member_left`（唯一提交点）→ ③ 重读 roster 并写目标成员的 `left` 缓存 → ④ 尽力关闭 block。提交后不回滚。④ 报 block/session not found（如已失败成员）视为成功，退出码 0；Rex 不可达退出码 3、其他错误退出码 1，两者均在 stderr 提示“成员已移出 mission，但 block `<id>` 可能仍存活”并给出 `rex block close -s <session> <id>`。因此 `remove-role` 的退出码 3 表示“已提交，block 可能仍存活”，而非“什么都没变”。已 left 的成员再次 remove 退出码 1，并附同样的 block 提示。读取方（`crew roster`、`mission show`、`msg post --to`、add-role brief）判定 left 均以 events 为准。
 
@@ -637,6 +639,7 @@ $ slot cpu -- bun scripts/bench-b7.ts --out .tmp-test/b7-bench --events 50000 --
 - 合成日志：50000 行 / 12296943 字节（平均 245.9 B/行），seed=42 确定性生成；组成约 75% message（body 60-300 字符）、8% member_status、5% delivery、6% inbox_read、各 2% question/answer/mission_state；末尾保证两成员各有未读定向消息（有积压但成员 `working`，稳态 tick 不写新事件、不投递）。
 - tick 测量：`startMission` + FakeRex/FakeClock 搭真实 mission 布局，成员状态 `working`；预热至连续两 tick 日志行数不变后，对 `(daemon as any).tick()` 测 wall time。`gap` 为相邻两次测量间真实间隔：gap=0 为背靠背（上一 tick 的 GC 压力计入下一 tick，偏悲观上界）；gap=30ms 更接近生产形态（生产 tick 间隔 500ms）。原始样本与汇总：`.tmp-test/b7-bench/b7-results.json` / `b7-results.md`；合成日志：`events-50k.ndjson`。
 - 样本量：readEvents/projectInbox 各 20 次（预热 3）；appendEvent 每档 60 条（预热 2）；tick 每场景 60 次；checkNoticeResidual/spawn 各 200 次（预热 10）。
+- 脚本在 `--out` 写入五份产物：`b7-results.json`、`b7-results.md`、`events-50k.ndjson`（历史文件名，实际有 `--events` 条事件）和两份前缀日志 `events-1000.ndjson`、`events-10000.ndjson`。只覆盖这些产物路径上的同名普通文件，不删除同名目录或其他内容。初始 mission、四个 tick 场景各自的 mission 和 append 副本放到本次运行专用的仓库 `.tmp-test/b7-work-*` 目录；启动时打印 `[b7] work=<绝对路径>`，正常完成或抛错时只递归清理本次临时目录。
 
 **测量数据（ms）。**
 

@@ -691,7 +691,7 @@ Options:
     .filter((m) => !m.left && m.handle)
     .map((m) => m.handle);
 
-  const allowedHandles = knownHandles.length > 0 ? [...knownHandles, 'human'] : [];
+  const allowedHandles = [...knownHandles, 'human'];
   let recipients: string[];
   try {
     recipients = parseRecipients(body, explicitTo.length > 0 ? explicitTo : undefined, allowedHandles);
@@ -727,6 +727,37 @@ Options:
   const dest = recipients.length > 0 ? recipients.map((r) => `@${r}`).join(', ') : 'all';
   console.log(`[#${event.seq}] @${from} -> ${dest}: ${eventBody.slice(0, 80)}`);
   return 0;
+}
+
+function writeMsgReadOutput(text: string): Promise<void> {
+  const stdout = process.stdout;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onError = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      // A failed write can emit 'error' immediately after calling back with an error.
+      setImmediate(() => stdout.off('error', onError));
+      const err = error as NodeJS.ErrnoException | undefined;
+      reject(new Error(`stdout write failed; messages not acknowledged: ${err?.code || err?.message || String(error)}`));
+    };
+
+    stdout.on('error', onError);
+    try {
+      stdout.write(text, (error) => {
+        if (settled) return;
+        if (error) {
+          onError(error);
+          return;
+        }
+        settled = true;
+        stdout.off('error', onError);
+        resolve();
+      });
+    } catch (error) {
+      onError(error);
+    }
+  });
 }
 
 async function handleMsgRead(args: string[]): Promise<number> {
@@ -810,15 +841,17 @@ Options:
       return 0;
     }
 
+    const lines: string[] = [];
     for (const msg of proj.allInboxMessages) {
       const toStr = msg.to.length ? msg.to.map((t) => `@${t}`).join(', ') : 'all';
-      console.log(`[#${msg.seq}] @${msg.from} -> ${toStr}\n  ${msg.body}`);
+      lines.push(`[#${msg.seq}] @${msg.from} -> ${toStr}\n  ${msg.body}`);
       if (msg.attrs?.report) {
-        console.log(`  Report: ${msg.attrs.report}`);
+        lines.push(`  Report: ${msg.attrs.report}`);
       }
     }
 
     const lastSeq = proj.allInboxMessages[proj.allInboxMessages.length - 1].seq;
+    await writeMsgReadOutput(lines.join('\n') + '\n');
     appendEvent(ctx.eventsPath, {
       type: 'inbox_read',
       from: handle,
@@ -839,23 +872,24 @@ Options:
     return 0;
   }
 
+  const lines: string[] = [];
   for (const msg of proj.unread) {
     const toStr = msg.to.length ? msg.to.map((t) => `@${t}`).join(', ') : 'all';
-    console.log(`[#${msg.seq}] @${msg.from} -> ${toStr}\n  ${msg.body}`);
+    lines.push(`[#${msg.seq}] @${msg.from} -> ${toStr}\n  ${msg.body}`);
     if (msg.attrs?.report) {
-      console.log(`  Report: ${msg.attrs.report}`);
+      lines.push(`  Report: ${msg.attrs.report}`);
     }
   }
 
   if (proj.otherMessages.length > 0) {
-    console.log('\n--- Recent messages between other members ---');
+    lines.push('\n--- Recent messages between other members ---');
     for (const other of proj.otherMessages) {
-      console.log(`  [#${other.seq}] @${other.from} -> ${other.to.map((t) => `@${t}`).join(', ')}: ${other.preview}`);
+      lines.push(`  [#${other.seq}] @${other.from} -> ${other.to.map((t) => `@${t}`).join(', ')}: ${other.preview}`);
     }
   }
 
-  // Flush stdout before confirming read
   const lastUnreadSeq = proj.unread[proj.unread.length - 1].seq;
+  await writeMsgReadOutput(lines.join('\n') + '\n');
   appendEvent(ctx.eventsPath, {
     type: 'inbox_read',
     from: handle,
@@ -1035,9 +1069,9 @@ Options:
   let resolvedChoice = choiceInput;
   const choices = questionEvent.choices;
   if (Array.isArray(choices) && choices.length > 0) {
-    const num = parseInt(choiceInput, 10);
-    if (!isNaN(num) && num >= 1 && num <= choices.length) {
-      resolvedChoice = choices[num - 1];
+    const index = /^[+-]?\d+$/.test(choiceInput) ? Number(choiceInput) : NaN;
+    if (index >= 1 && index <= choices.length) {
+      resolvedChoice = choices[index - 1];
     } else if (!choices.includes(choiceInput)) {
       console.error(`Invalid choice "${choiceInput}". Available: ${choices.map((c, i) => `[${i + 1}] ${c}`).join(', ')}`);
       return 2;
@@ -1261,16 +1295,7 @@ Arguments:
       return 0;
     }
     const usage = 'Usage: crew stop <id>';
-    const positional: string[] = [];
-    for (let i = 1; i < args.length; i++) {
-      const arg = args[i];
-      if (isFlagLike(arg)) unknownArgument(arg, usage);
-      else positional.push(arg);
-    }
-    if (positional.length !== 1) {
-      throwUsage('Error: mission stop requires exactly one mission id.', usage);
-    }
-    const id = positional[0];
+    const id = parseExactlyOnePositional(args.slice(1), usage, 'mission id');
     await stopMission(id, rex);
     console.log(`Mission stopped: ${id}`);
     return 0;
@@ -1286,16 +1311,7 @@ Arguments:
       return 0;
     }
     const usage = 'Usage: crew attach <id>';
-    const positional: string[] = [];
-    for (let i = 1; i < args.length; i++) {
-      const arg = args[i];
-      if (isFlagLike(arg)) unknownArgument(arg, usage);
-      else positional.push(arg);
-    }
-    if (positional.length !== 1) {
-      throwUsage('Error: mission attach requires exactly one mission id.', usage);
-    }
-    const id = positional[0];
+    const id = parseExactlyOnePositional(args.slice(1), usage, 'mission id');
     await attachMission(id, rex);
     return 0;
   }

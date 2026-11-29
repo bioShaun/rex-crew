@@ -48,6 +48,7 @@ async function runCli(
   const err: string[] = [];
   const originalLog = console.log;
   const originalError = console.error;
+  const originalWrite = process.stdout.write;
   const previousEnv = new Map<string, string | undefined>();
 
   for (const key of CREW_ENV_KEYS) {
@@ -60,11 +61,18 @@ async function runCli(
 
   console.log = (...parts: any[]) => out.push(parts.map(String).join(' '));
   console.error = (...parts: any[]) => err.push(parts.map(String).join(' '));
+  process.stdout.write = (chunk, encodingOrCallback, callback?: (error?: Error | null) => void) => {
+    out.push(...String(chunk).replace(/\n$/, '').split('\n'));
+    const cb = typeof encodingOrCallback === 'function' ? encodingOrCallback : callback;
+    queueMicrotask(() => cb?.());
+    return true;
+  };
 
   try {
     const code = await main(args, options?.rex);
     return { code, out, err };
   } finally {
+    process.stdout.write = originalWrite;
     console.log = originalLog;
     console.error = originalError;
     for (const key of CREW_ENV_KEYS) {
@@ -245,6 +253,23 @@ describe('B2 CLI contract: mission targeting, argument validation, Rex availabil
     expect(res.code).toBe(2);
     expect(res.err.join('\n')).toContain('Mission not found');
   });
+
+  for (const op of ['stop', 'attach']) {
+    it(`mission ${op} rejects an empty explicit id without calling Rex`, async () => {
+      const workspace = makeWorkspace(`empty-id-${op}-workspace`);
+      const crewHome = path.join(workspace, '.crew');
+      const ctx = createPairMission('empty-id-latest', workspace, crewHome);
+      const fakeRex = new FakeRexAdapter();
+      await fakeRex.newSession(`crew-${ctx.id}`, { window: 'console', command: ['bash'] });
+      fakeRex.calls.length = 0;
+
+      const res = await runCli([op, ''], { rex: fakeRex, env: { CREW_HOME: crewHome } });
+
+      expect(res.code).toBe(2);
+      expect(res.err.join('\n')).toContain('mission id must not be empty');
+      expect(fakeRex.calls).toEqual([]);
+    });
+  }
 
   it('mission ls prints local JSON but exits 3 and warns when Rex is unreachable', async () => {
     const workspace = makeWorkspace('rex-ls-workspace');

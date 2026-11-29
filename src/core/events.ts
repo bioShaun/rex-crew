@@ -149,7 +149,14 @@ export function appendEvent(
     };
 
     const lineBytes = Buffer.from(JSON.stringify(event) + '\n');
-    fs.writeSync(fd, lineBytes, 0, lineBytes.length, size);
+    let written = 0;
+    while (written < lineBytes.length) {
+      const bytesWritten = fs.writeSync(fd, lineBytes, written, lineBytes.length - written, size + written);
+      if (bytesWritten === 0) {
+        throw new Error(`writeSync made no progress while appending to ${eventsPath}`);
+      }
+      written += bytesWritten;
+    }
 
     return event;
   } finally {
@@ -164,7 +171,8 @@ export function readEvents(eventsPath: string): CrewEvent[] {
   }
 
   const content = fs.readFileSync(eventsPath, 'utf-8');
-  const lines = content.split('\n');
+  // §5.2: a record is not committed until its terminating LF is present.
+  const lines = content.slice(0, content.lastIndexOf('\n') + 1).split('\n');
   const events: CrewEvent[] = [];
 
   for (const line of lines) {

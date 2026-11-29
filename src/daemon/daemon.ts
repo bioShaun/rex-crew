@@ -272,6 +272,10 @@ export class MissionDaemon {
   private async reconcileBlocks(): Promise<void> {
     if (this.stopped) return;
 
+    // 缺失证据只适用于请求前已知的 block；快照中存在的 block 仍可查进程。
+    const knownBlockIds = new Set(
+      Array.from(this.members.values(), (member) => member.blockId).filter(Boolean)
+    );
     let blocks: BlockInfo[];
     try {
       blocks = await this.rex.listBlocks(this.sessionLabel);
@@ -318,6 +322,7 @@ export class MissionDaemon {
       let details: PendingExitEvidence = {};
 
       if (!presentBlockIds.has(member.blockId)) {
+        if (!knownBlockIds.has(member.blockId)) continue;
         evidence = 'block_missing';
       } else if (member.pendingExitEvidence) {
         evidence = 'child_exited';

@@ -74,7 +74,14 @@ describe('CLI Commands (§6, §10)', () => {
 
     let logs: string[] = [];
     const origLog = console.log;
+    const origWrite = process.stdout.write;
     console.log = (...args) => logs.push(args.join(' '));
+    process.stdout.write = (chunk, encodingOrCallback, callback?: (error?: Error | null) => void) => {
+      logs.push(...String(chunk).replace(/\n$/, '').split('\n'));
+      const cb = typeof encodingOrCallback === 'function' ? encodingOrCallback : callback;
+      queueMicrotask(() => cb?.());
+      return true;
+    };
 
     try {
       // 1. roster
@@ -172,6 +179,7 @@ describe('CLI Commands (§6, §10)', () => {
       const codePostAtHuman = await main(['msg', 'post', '@human hello from agent']);
       expect(codePostAtHuman).toBe(0);
     } finally {
+      process.stdout.write = origWrite;
       console.log = origLog;
       process.env = origEnv;
     }
@@ -251,6 +259,7 @@ describe('CLI Commands (§6, §10)', () => {
       const origEnv = { ...process.env };
       const origLog = console.log;
       const origError = console.error;
+      const origWrite = process.stdout.write;
       const cap = {
         out: [] as string[],
         err: [] as string[],
@@ -262,14 +271,67 @@ describe('CLI Commands (§6, §10)', () => {
       Object.assign(process.env, env);
       console.log = (...args) => cap.out.push(args.join(' '));
       console.error = (...args) => cap.err.push(args.join(' '));
+      process.stdout.write = (chunk, encodingOrCallback, callback?: (error?: Error | null) => void) => {
+        cap.out.push(...String(chunk).replace(/\n$/, '').split('\n'));
+        const cb = typeof encodingOrCallback === 'function' ? encodingOrCallback : callback;
+        queueMicrotask(() => cb?.());
+        return true;
+      };
       try {
         await fn(cap);
       } finally {
+        process.stdout.write = origWrite;
         console.log = origLog;
         console.error = origError;
         process.env = origEnv;
       }
     }
+
+    it('msg post validates recipients with an empty active roster', async () => {
+      const crewHome = path.join(TEST_DIR, '.crew');
+      const ctx = createMissionDir({
+        id: '20261113-all-left',
+        title: 'All Members Left',
+        crewName: 'pair',
+        goal: 'Validate message addressing after all members leave',
+        crewHome,
+        cwd: TEST_DIR,
+      });
+
+      // D18: member_left is authoritative even without the roster cache update.
+      for (const event of readEvents(ctx.eventsPath)) {
+        if (event.type === 'member_joined') {
+          appendEvent(ctx.eventsPath, {
+            type: 'member_left',
+            handle: event.handle,
+            block_id: event.block_id,
+            reason: 'removed',
+          });
+        }
+      }
+      const eventLog = fs.readFileSync(ctx.eventsPath, 'utf8');
+
+      await withCliCapture({ CREW_HOME: crewHome, CREW_MISSION: ctx.id, CREW_HANDLE: 'human' }, async (cap) => {
+        for (const handle of ['stranger', 'executor']) {
+          for (const args of [['--to', handle, 'Reject this'], [`@${handle} Reject this`]]) {
+            cap.reset();
+            expect(await main(['msg', 'post', ...args])).toBe(2);
+            expect(cap.err.join('\n')).toContain(`Unknown handle: "${handle}"`);
+            expect(fs.readFileSync(ctx.eventsPath, 'utf8')).toBe(eventLog);
+          }
+        }
+
+        expect(await main(['msg', 'post', '--to', 'human', 'Explicit human'])).toBe(0);
+        expect(await main(['msg', 'post', '@human Mention human'])).toBe(0);
+        expect(await main(['msg', 'post', 'Broadcast'])).toBe(0);
+        const messages = readEvents(ctx.eventsPath).filter((event) => event.type === 'message');
+        expect(messages.map(({ to, body }) => ({ to, body }))).toEqual([
+          { to: ['human'], body: 'Explicit human' },
+          { to: ['human'], body: 'Mention human' },
+          { to: [], body: 'Broadcast' },
+        ]);
+      });
+    });
 
     it('msg read --since outputs unread reminder to stderr when unread messages remain', async () => {
       const crewHome = path.join(TEST_DIR, '.crew-read-note');
@@ -303,6 +365,39 @@ describe('CLI Commands (§6, §10)', () => {
         cap.reset();
         await main(['msg', 'read', '--since', '1']);
         expect(cap.err.some((l) => l.includes('unread message(s) remain'))).toBe(false);
+      });
+    });
+
+    it.each([
+      { input: '1 天后删除', choice: '1 天后删除' },
+      { input: '1oops', choice: null },
+      { input: '1', choice: '保留' },
+    ])('answer resolves choice $input without accepting a numeric prefix as an index', async ({ input, choice }) => {
+      const crewHome = path.join(TEST_DIR, '.crew-answer-choice');
+      const ctx = createMissionDir({
+        id: '20261113-answer-choice',
+        title: 'Answer Choice Test',
+        crewName: 'pair',
+        goal: 'Test text and index selection in answer command',
+        crewHome,
+        cwd: TEST_DIR,
+      });
+      const { seq: qid } = appendEvent(ctx.eventsPath, {
+        type: 'question',
+        from: 'planner',
+        body: '何时删除？',
+        choices: ['保留', '1 天后删除'],
+      });
+      const eventsBefore = fs.readFileSync(ctx.eventsPath, 'utf8');
+
+      await withCliCapture({ CREW_HOME: crewHome, CREW_MISSION: ctx.id, CREW_HANDLE: 'human' }, async () => {
+        expect(await main(['answer', String(qid), input])).toBe(choice === null ? 2 : 0);
+        if (choice === null) {
+          expect(fs.readFileSync(ctx.eventsPath, 'utf8')).toBe(eventsBefore);
+        } else {
+          const answers = readEvents(ctx.eventsPath).filter((event) => event.type === 'answer');
+          expect(answers).toMatchObject([{ qid, choice }]);
+        }
       });
     });
 

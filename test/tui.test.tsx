@@ -562,6 +562,25 @@ describe('M4 Console TUI 组件测试 (design.md §9, §12)', () => {
       }
     });
 
+    it.each([
+      ['普通输入', '', ''],
+      ['bracketed paste', '\x1b[200~', '\x1b[201~'],
+    ])('createMouseStdinWrapper 无损透传分片 UTF-8：%s', (_mode, prefix, suffix) => {
+      const { source, wrapper, mouseEvents, received } = setupMouseWrapper();
+      const chinese = Buffer.from('你');
+      const emoji = Buffer.from('😀');
+      try {
+        source.write(Buffer.concat([Buffer.from(prefix + 'a'), chinese.subarray(0, 1)]));
+        source.write(Buffer.concat([chinese.subarray(1), emoji.subarray(0, 2)]));
+        source.write(Buffer.concat([emoji.subarray(2), Buffer.from('b' + suffix)]));
+
+        expect(received.join('')).toBe(`${prefix}a你😀b${suffix}`);
+        expect(mouseEvents).toEqual([]);
+      } finally {
+        wrapper.cleanup();
+      }
+    });
+
     it('estimateRoleCardHeight 与 hitTestRoleCard 确定性高度与命中计算', () => {
       const m1: Member = {
         handle: 'planner',

@@ -7,6 +7,8 @@ import {
   showMission,
   stopMission,
   attachMission,
+  addRoleToMission,
+  removeRoleFromMission,
 } from '../src/core/mission.js';
 import { FakeRexAdapter } from '../src/rex/fake.js';
 import { readEvents } from '../src/core/events.js';
@@ -69,6 +71,8 @@ describe('Mission Lifecycle (§10, §12 M2)', () => {
     expect(plannerCall?.args.env.CREW_MISSION).toBe(res.context.id);
     expect(executorCall?.args.env.CREW_HANDLE).toBe('executor');
     expect(executorCall?.args.env.CREW_MISSION).toBe(res.context.id);
+    expect(fakeRex.calls.filter((c) => c.method === 'runBlock').map((c) => c.args.session))
+      .toEqual([res.sessionId, res.sessionId, res.sessionId]);
 
     // 4. roster.json contains block_ids
     const roster = JSON.parse(fs.readFileSync(res.context.rosterPath, 'utf-8'));
@@ -191,6 +195,50 @@ describe('Mission Lifecycle (§10, §12 M2)', () => {
     expect(focusCalls.length).toBeGreaterThan(0);
   });
 
+  test('stored session ID isolates mission operations from a reused label in another workspace', async () => {
+    const workspaceA = { cwd: testRoot, crewHome };
+    const cwdB = path.join(testRoot, 'workspace-b');
+    fs.mkdirSync(cwdB);
+    const workspaceB = { cwd: cwdB, crewHome: path.join(cwdB, '.crew') };
+    const mission = { id: 'reused-mission', title: 'Reused mission', crewName: 'pair', goal: 'Test session identity' };
+    const a = await startMission({ ...mission, ...workspaceA }, fakeRex);
+    await stopMission(mission.id, fakeRex, workspaceA);
+    const b = await startMission({ ...mission, ...workspaceB }, fakeRex);
+    expect(b.sessionLabel).toBe(a.sessionLabel);
+    expect(b.sessionId).not.toBe(a.sessionId);
+
+    expect((await listMissions({ ...workspaceA, rex: fakeRex }))[0]?.status).toBe('ended');
+    expect((await showMission(mission.id, { ...workspaceA, rex: fakeRex })).status).toBe('ended');
+    expect((await listMissions({ ...workspaceB, rex: fakeRex }))[0]?.status).toBe('active');
+    expect((await showMission(mission.id, { ...workspaceB, rex: fakeRex })).status).toBe('active');
+
+    const add = { missionId: mission.id, role: 'planner', handle: 'extra_planner', callerHandle: 'human' };
+    const remove = { missionId: mission.id, handle: 'planner', callerHandle: 'human' };
+    const bBlocks = await fakeRex.listBlocks(b.sessionId);
+    const firstOldCall = fakeRex.calls.length;
+    await attachMission(mission.id, fakeRex, workspaceA);
+    await expect(addRoleToMission({ ...add, ...workspaceA }, fakeRex)).rejects.toThrow('Session not found');
+    await removeRoleFromMission({ ...remove, ...workspaceA }, fakeRex);
+    await stopMission(mission.id, fakeRex, workspaceA);
+    expect(fakeRex.calls.slice(firstOldCall).map((c) => [c.method, c.args.session])).toEqual([
+      ['listBlocks', a.sessionId], ['focus', a.sessionId], ['runBlock', a.sessionId],
+      ['killBlock', a.sessionId], ['killSession', a.sessionId],
+    ]);
+    expect(readEvents(a.context.eventsPath).some((e) => e.type === 'member_left' && e.handle === 'planner')).toBe(true);
+    expect(await fakeRex.listBlocks(b.sessionId)).toEqual(bBlocks);
+
+    await attachMission(mission.id, fakeRex, workspaceB);
+    expect(fakeRex.calls.findLast((c) => c.method === 'focus')?.args).toEqual({
+      session: b.sessionId, target: bBlocks.find((block) => block.label === 'console')?.blockId,
+    });
+    const joined = await addRoleToMission({ ...add, ...workspaceB }, fakeRex);
+    expect((await fakeRex.listBlocks(b.sessionId)).some((block) => block.blockId === joined.member.block_id)).toBe(true);
+    const left = await removeRoleFromMission({ ...remove, ...workspaceB }, fakeRex);
+    expect((await fakeRex.listBlocks(b.sessionId)).some((block) => block.blockId === left.block_id)).toBe(false);
+    await stopMission(mission.id, fakeRex, workspaceB);
+    expect(await fakeRex.listSessions()).toEqual([]);
+  });
+
   test('startMission uses cwd config and stores runtime delivery capabilities in initial roster', async () => {
     const configDir = path.join(testRoot, '.crew', 'config');
     fs.mkdirSync(configDir, { recursive: true });
@@ -217,6 +265,13 @@ describe('Mission Lifecycle (§10, §12 M2)', () => {
 
 
   test('startMission cleans up the Rex session if a later block fails to start', async () => {
+    const originalNewSession = fakeRex.newSession.bind(fakeRex);
+    let createdSessionId: string | undefined;
+    fakeRex.newSession = async (label, options) => {
+      const session = await originalNewSession(label, options);
+      createdSessionId = session.sessionId;
+      return session;
+    };
     const originalRunBlock = fakeRex.runBlock.bind(fakeRex);
     fakeRex.runBlock = async (session: string, options: any) => {
       if (options.label === 'executor') {
@@ -239,6 +294,7 @@ describe('Mission Lifecycle (§10, §12 M2)', () => {
     ).rejects.toThrow('simulated executor start failure');
 
     expect((await fakeRex.listSessions()).length).toBe(0);
+    expect(fakeRex.calls.find((c) => c.method === 'killSession')?.args.session).toBe(createdSessionId);
   });
 
 });

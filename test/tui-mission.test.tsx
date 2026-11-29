@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'bun:test';
+import { describe, it, expect, spyOn } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import React from 'react';
@@ -13,6 +13,59 @@ const tick = (ms: number = 25) => new Promise((resolve) => setTimeout(resolve, m
 
 describe('M4 Console TUI 真实 Mission 对接集成测试 (design.md §9, §12)', () => {
   const tmpRoot = path.join(process.cwd(), '.tmp-test', `tui-integ-${Date.now()}`);
+
+  it('MissionApp 不因 Rex 状态更新重读挂载时的磁盘快照', async () => {
+    const ctx = createMissionDir({
+      title: 'Rex 状态刷新',
+      crewName: 'pair',
+      goal: '验证实时状态刷新不重复读盘',
+      crewHome: tmpRoot,
+    });
+    const fakeRex = new FakeRexAdapter();
+    const { blockId } = await fakeRex.newSession(`crew-${ctx.id}`, { command: ['sh'] });
+    const roster = JSON.parse(fs.readFileSync(ctx.rosterPath, 'utf-8'));
+    roster.members[0].block_id = blockId;
+    fs.writeFileSync(ctx.rosterPath, JSON.stringify(roster));
+
+    const readFile = spyOn(fs, 'readFileSync');
+    const stat = spyOn(fs, 'statSync');
+    const missionReads = () => readFile.mock.calls.map(([file]) => file).filter(
+      (file) => file === ctx.missionJsonPath || file === ctx.rosterPath || file === ctx.eventsPath
+    );
+    const watchedStats = () => stat.mock.calls.map(([file]) => file).filter(
+      (file) => file === ctx.eventsPath || file === ctx.rosterPath
+    );
+
+    try {
+      const { lastFrame, unmount } = render(<MissionApp context={ctx} rex={fakeRex} />);
+      try {
+        expect(missionReads()).toEqual([ctx.missionJsonPath, ctx.rosterPath, ctx.eventsPath]);
+        expect(watchedStats()).toEqual([ctx.eventsPath, ctx.rosterPath]);
+        readFile.mockClear();
+        stat.mockClear();
+
+        const reactEnv = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+        const previousActEnvironment = reactEnv.IS_REACT_ACT_ENVIRONMENT;
+        reactEnv.IS_REACT_ACT_ENVIRONMENT = true;
+        try {
+          await React.act(() => {
+            fakeRex.setBlockProgramStatus(blockId, { state: 'working', msg: 'live check', app: 'pi' });
+          });
+        } finally {
+          if (previousActEnvironment === undefined) delete reactEnv.IS_REACT_ACT_ENVIRONMENT;
+          else reactEnv.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
+        }
+
+        expect(lastFrame()).toContain('live check');
+        expect({ reads: missionReads(), stats: watchedStats() }).toEqual({ reads: [], stats: [] });
+      } finally {
+        unmount();
+      }
+    } finally {
+      stat.mockRestore();
+      readFile.mockRestore();
+    }
+  });
 
   it('MissionApp 从磁盘读取 mission、roster 与 events 并支持双向事件同步', async () => {
     // 1. 初始化一个真实的 mission 目录

@@ -9,6 +9,7 @@ import {
   addRoleToMission,
   removeRoleFromMission,
   startMission,
+  writeJsonAtomic,
   type StartMissionResult,
 } from '../src/core/mission.js';
 import { main } from '../src/cli/cli-impl.js';
@@ -377,7 +378,7 @@ describe('B3 成员存活与 mission 状态（D1/D3/D18，design §7/§8/§13 F1
     );
     expect(err.message).toContain('成员已移出 mission');
     expect(err.message).toContain(executor.block_id);
-    expect(err.message).toContain(`rex block close -s ${missionRes.sessionLabel} ${executor.block_id}`);
+    expect(err.message).toContain(`rex block close -s ${missionRes.sessionId} ${executor.block_id}`);
     expect(readEvents(eventsPath).some((e) => e.type === 'member_left' && e.handle === 'executor')).toBe(true);
     const roster = JSON.parse(fs.readFileSync(rosterPath, 'utf-8'));
     expect(roster.members.find((m: any) => m.handle === 'executor').left).toBe(true);
@@ -409,7 +410,7 @@ describe('B3 成员存活与 mission 状态（D1/D3/D18，design §7/§8/§13 F1
     );
     expect(err.message).toContain('成员已移出 mission');
     expect(err.message).toContain(executor.block_id);
-    expect(err.message).toContain(`rex block close -s ${missionRes.sessionLabel} ${executor.block_id}`);
+    expect(err.message).toContain(`rex block close -s ${missionRes.sessionId} ${executor.block_id}`);
     expect(readEvents(eventsPath).some((e) => e.type === 'member_left' && e.handle === 'executor')).toBe(true);
     const roster = JSON.parse(fs.readFileSync(rosterPath, 'utf-8'));
     expect(roster.members.find((m: any) => m.handle === 'executor').left).toBe(true);
@@ -952,6 +953,137 @@ describe('B3 成员存活与 mission 状态（D1/D3/D18，design §7/§8/§13 F1
     expect(latestMissionState(eventsPath)).not.toBe('failed');
 
     await daemon.stop();
+  });
+
+  test('reconcile 的旧 listBlocks 快照不判新加入成员退出，下一轮仍可投递 brief', async () => {
+    const fakeRex = new FakeRexAdapter();
+    const clock = new FakeClock(1000);
+    const { missionRes, eventsPath } = await createPairHarness(
+      fakeRex, testRoot, crewHome, 'B3 reconcile stale blocks'
+    );
+    const daemon = new MissionDaemon({
+      missionId: missionRes.context.id,
+      cwd: testRoot,
+      crewHome,
+      rex: fakeRex,
+      clock,
+    });
+    await daemon.start();
+
+    const originalListBlocks = fakeRex.listBlocks.bind(fakeRex);
+    const snapshotTaken = Promise.withResolvers<Awaited<ReturnType<FakeRexAdapter['listBlocks']>>>();
+    const releaseSnapshot = Promise.withResolvers<void>();
+    fakeRex.listBlocks = async (session) => {
+      fakeRex.listBlocks = originalListBlocks;
+      const blocks = await originalListBlocks(session);
+      snapshotTaken.resolve(blocks);
+      await releaseSnapshot.promise;
+      return blocks;
+    };
+
+    const reconcile = () => (daemon as any).reconcileBlocks() as Promise<void>;
+    const staleReconcile = reconcile();
+    try {
+      const oldBlocks = await snapshotTaken.promise;
+      const { member } = await addRoleToMission(
+        {
+          missionId: missionRes.context.id,
+          role: 'planner',
+          handle: 'planner2',
+          callerHandle: 'human',
+          cwd: testRoot,
+          crewHome,
+        },
+        fakeRex
+      );
+      expect(oldBlocks.some((block) => block.blockId === member.block_id)).toBe(false);
+
+      releaseSnapshot.resolve();
+      await staleReconcile;
+      const expectNoExit = () => {
+        const events = readEvents(eventsPath);
+        expect(events.filter((event) =>
+          event.type === 'member_status' && event.handle === member.handle &&
+          (event.state === 'failed' || event.exit_evidence !== undefined)
+        )).toEqual([]);
+        expect(latestMissionState(eventsPath)).not.toBe('failed');
+      };
+      expectNoExit();
+
+      await reconcile();
+      fakeRex.setBlockProgramStatus(member.block_id, { records: [{ state: 'idle' }] });
+      await clock.advanceAsync(1000);
+      expect(fakeRex.calls.some((call) =>
+        call.method === 'sendText' && call.args.blockId === member.block_id &&
+        call.args.text === `[crew] you are @${member.handle} in mission ${missionRes.context.id} - run: crew brief`
+      )).toBe(true);
+      fakeRex.setBlockProgramStatus(member.block_id, { records: [{ state: 'working' }] });
+      await clock.advanceAsync(500);
+      expect(readEvents(eventsPath).some((event) =>
+        event.type === 'delivery' && event.handle === member.handle && event.state === 'confirmed'
+      )).toBe(true);
+      expectNoExit();
+    } finally {
+      await daemon.stop();
+      releaseSnapshot.resolve();
+      await staleReconcile;
+    }
+  });
+
+  test('首次 reconcile 检查快照内、稍后才写入 roster 的 block，快退成员不收 brief', async () => {
+    const fakeRex = new FakeRexAdapter();
+    const clock = new FakeClock(1000);
+    const { context } = await startMission({
+      title: 'B3 reconcile late roster',
+      crewName: 'pair',
+      goal: 'Check process exit before the first delivery',
+      cwd: testRoot,
+      crewHome,
+    }, fakeRex);
+    const roster = JSON.parse(fs.readFileSync(context.rosterPath, 'utf-8'));
+    const executor = roster.members.find((member: { handle: string }) => member.handle === 'executor');
+    // 模拟启动先创建 block，后发布完整 roster；退出事件也发生在订阅之前。
+    writeJsonAtomic(context.rosterPath, { members: [] });
+    fakeRex.setBlockProgramStatus(executor.block_id, { records: [{ state: 'idle' }] });
+    fakeRex.simulateProcessExit(executor.block_id, { closeBlock: false, exitCode: 9 });
+
+    const originalListBlocks = fakeRex.listBlocks.bind(fakeRex);
+    const snapshotTaken = Promise.withResolvers<Awaited<ReturnType<FakeRexAdapter['listBlocks']>>>();
+    const releaseSnapshot = Promise.withResolvers<void>();
+    fakeRex.listBlocks = async (session) => {
+      fakeRex.listBlocks = originalListBlocks;
+      const blocks = await originalListBlocks(session);
+      snapshotTaken.resolve(blocks);
+      await releaseSnapshot.promise;
+      return blocks;
+    };
+
+    const daemon = new MissionDaemon({ missionId: context.id, cwd: testRoot, crewHome, rex: fakeRex, clock });
+    const starting = daemon.start();
+    try {
+      const blocks = await snapshotTaken.promise;
+      expect(blocks.some((block) => block.blockId === executor.block_id)).toBe(true);
+      writeJsonAtomic(context.rosterPath, roster);
+      releaseSnapshot.resolve();
+      await starting;
+
+      const failure = readEvents(context.eventsPath).find((event) =>
+        event.type === 'member_status' && event.handle === 'executor' && event.state === 'failed'
+      );
+      const noticeSent = fakeRex.calls.some((call) =>
+        call.method === 'sendText' && call.args.blockId === executor.block_id
+      );
+      expect({ evidence: failure?.exit_evidence, exitCode: failure?.exit_code, noticeSent }).toEqual({
+        evidence: 'process_last_exit', exitCode: 9, noticeSent: false,
+      });
+    } finally {
+      releaseSnapshot.resolve();
+      try {
+        await starting;
+      } finally {
+        await daemon.stop();
+      }
+    }
   });
 
   test('program_status 查询失败使当前状态未知：reconcile 前不投递，持续失败不进 settled', async () => {

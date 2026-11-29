@@ -14,9 +14,12 @@
  * 产物：
  *   <out>/b7-results.json   全部原始样本与汇总
  *   <out>/b7-results.md     汇总表格（markdown）
- *   <out>/events-50k.ndjson 合成日志（供复核）
+ *   <out>/events-50k.ndjson 合成日志（历史文件名，记录 --events 条事件）
+ *   <out>/events-{1000,10000}.ndjson  用于缩放测量的前缀日志
  *
- * 所有临时文件均写入项目内 .tmp-test/ 子目录，不碰系统 /tmp。
+ * 上述产物可覆盖同名普通文件，--out 中其他内容保持不变。
+ * 临时 mission 和 append 副本放在仓库 .tmp-test/b7-work-* 下；启动时打印
+ * [b7] work=<绝对路径>，正常结束或出错时只递归清理本次临时目录。
  */
 
 import * as fs from 'node:fs';
@@ -247,7 +250,6 @@ async function measureDaemonTick(options: {
    */
   gapMs?: number;
 }): Promise<TickMeasurement> {
-  fs.rmSync(options.homeDir, { recursive: true, force: true });
   fs.mkdirSync(options.homeDir, { recursive: true });
   if (options.configFiles) {
     for (const [rel, content] of Object.entries(options.configFiles)) {
@@ -332,6 +334,18 @@ async function measureDaemonTick(options: {
 // ---------- 主流程 ----------
 
 async function main() {
+  const tempRoot = path.resolve(import.meta.dir, '..', '.tmp-test');
+  fs.mkdirSync(tempRoot, { recursive: true });
+  const workDir = fs.mkdtempSync(path.join(tempRoot, 'b7-work-'));
+  try {
+    console.log(`[b7] work=${workDir}`);
+    await runBenchmark(workDir);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+async function runBenchmark(workDir: string) {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const results: Record<string, any> = {
     meta: {
@@ -358,8 +372,7 @@ async function main() {
   console.log(`[b7] out=${OUT_DIR} events=${TOTAL_EVENTS} seed=${SEED}`);
 
   // 1. 用 startMission + FakeRex 建一个真实布局的 mission（pair = planner + executor）
-  const benchHome = path.join(OUT_DIR, 'home');
-  fs.rmSync(benchHome, { recursive: true, force: true });
+  const benchHome = path.join(workDir, 'home');
   fs.mkdirSync(benchHome, { recursive: true });
   const fakeRex = new FakeRexAdapter();
   const missionRes = await startMission(
@@ -428,7 +441,7 @@ async function main() {
   // 5. appendEvent 单条/批量（在副本上测，避免污染基准文件）
   for (const n of [...smallSizes, TOTAL_EVENTS]) {
     const src = n === TOTAL_EVENTS ? eventsCopy : path.join(OUT_DIR, `events-${n}.ndjson`);
-    const workCopy = path.join(OUT_DIR, `append-work-${n}.ndjson`);
+    const workCopy = path.join(workDir, `append-work-${n}.ndjson`);
     fs.copyFileSync(src, workCopy);
     // 预热 2 条后再测 60 条
     for (let i = 0; i < 2; i++) {
@@ -493,7 +506,7 @@ async function main() {
     for (const sc of scenarios) {
       const m = await measureDaemonTick({
         crewName: sc.crewName,
-        homeDir: path.join(OUT_DIR, `tick-home-${sc.crewName}`),
+        homeDir: path.join(workDir, `tick-home-${sc.key}`),
         ticks: TICKS,
         configFiles: sc.configFiles,
         gapMs: sc.gapMs,

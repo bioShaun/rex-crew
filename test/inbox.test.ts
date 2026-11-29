@@ -32,6 +32,24 @@ describe('inbox.ts (§5.3 Inbox Projection Rules)', () => {
     expect(proj.unread.map((m) => m.seq)).toEqual([5]);
   });
 
+  it.each([
+    { kind: 'same-seq', upTo: 4 },
+    { kind: 'future', upTo: 100 },
+    { kind: 'fractional', upTo: 3.5 },
+  ])('ignores $kind up_to and keeps unacknowledged messages unread', ({ upTo }) => {
+    const events: CrewEvent[] = [
+      { seq: 1, ts: '2026-11-12T00:00:01Z', type: 'message', from: 'human', to: ['planner'], body: 'already read' } as MessageEvent,
+      { seq: 2, ts: '2026-11-12T00:00:02Z', type: 'inbox_read', from: 'planner', up_to: 1 } as InboxReadEvent,
+      { seq: 3, ts: '2026-11-12T00:00:03Z', type: 'message', from: 'human', to: ['planner'], body: 'unread before invalid ack' } as MessageEvent,
+      { seq: 4, ts: '2026-11-12T00:00:04Z', type: 'inbox_read', from: 'planner', up_to: upTo } as InboxReadEvent,
+      { seq: 5, ts: '2026-11-12T00:00:05Z', type: 'message', from: 'human', to: ['planner'], body: 'unread after invalid ack' } as MessageEvent,
+    ];
+
+    const proj = projectInbox(events, 'planner');
+    expect(proj.unread.map((m) => m.seq)).toEqual([3, 5]);
+    expect(proj.currentWatermark).toBe(1);
+  });
+
   it('reading snapshot: new messages arriving after read snapshot remain unread', () => {
     const initialEvents: CrewEvent[] = [
       { seq: 1, ts: '2026-11-12T00:00:01Z', type: 'message', from: 'human', to: ['planner'], body: 'm1' } as MessageEvent,
