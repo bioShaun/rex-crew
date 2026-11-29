@@ -114,7 +114,7 @@ command = "devin"
 command = "claude"
 ```
 
-校验（`crew crew check <name>` 与 `mission start` 都执行）：至少 1 个 slot；handle 唯一且合法、不用保留字；role、runtime 可解析；runtime 命令在 PATH 中。**不自动添加任何权限放宽参数**：要不要用 bypass 模式，由用户写进 role 或 slot 的 `args`。
+校验（`crew check <name>`（等价于 `crew crew check <name>`）与 `mission start` 都执行）：至少 1 个 slot；handle 唯一且合法、不用保留字；role、runtime 可解析；runtime 命令在 PATH 中。**不自动添加任何权限放宽参数**：要不要用 bypass 模式，由用户写进 role 或 slot 的 `args`。
 
 ### 4.3 默认 crew `pair`
 
@@ -307,8 +307,9 @@ crew roster                         # 查看成员与状态
 
 ```
 crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]
-crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
-crew mission ls | show <id> [--json] | stop <id> | attach <id>    # attach = rex focus 到已有 block，不重建 console
+crew start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
+crew ls | show <id> [--json] | stop <id> | attach <id> | feed [<id>]
+crew check <name>
 crew mission add-role | remove-role <handle> --mission <id>       # 仅 human；remove-role 契约见下
 crew msg post | read | (同 §6)          # 在 mission 外使用需 --mission <id>；人默认以 human 身份发送
 crew ask | answer <qid> <n> [--note t]
@@ -318,6 +319,8 @@ crew role ls | show <name>
 crew daemon <mission>                   # 一般由 mission start 拉起
 crew tui <mission>
 ```
+
+`crew start/ls/show/stop/attach/feed` 分别是 `crew mission start/ls/show/stop/attach/feed` 的高频简写；`crew check <name>` 是 `crew crew check <name>` 的简写。简写只是转发，参数、退出码与 canonical 形式一致；`crew mission ...` 与 `crew crew ...` 原形式继续支持。`attach` 表示 rex focus 到已有 block，不重建 console。
 
 退出码沿用 Runner：`0` 成功；`1` 被拒绝或运行错误；`2` 用法或引用错误；`3` Rex server 不可达。
 

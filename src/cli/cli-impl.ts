@@ -178,6 +178,15 @@ export async function main(args: string[], rexAdapter?: RexAdapter): Promise<num
     }
 
     switch (sub) {
+      case 'check':
+        return await handleCrew(['check', ...args.slice(1)]);
+      case 'start':
+      case 'ls':
+      case 'show':
+      case 'stop':
+      case 'attach':
+      case 'feed':
+        return await handleMission([sub, ...args.slice(1)], rex);
       case 'crew':
         return await handleCrew(args.slice(1));
       case 'role':
@@ -395,25 +404,30 @@ function printHelp() {
 
 Usage:
   crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]
-  crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
-  crew mission ls [--json]
-  crew mission show [<id>] [--json]
-  crew mission stop <id>
-  crew mission attach <id>
-  crew mission feed [<id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]
-  crew mission add-role <role> [--handle <h>] [--runtime <r>] [--task <text>] [--mission <id>]
-  crew mission remove-role <handle> [--mission <id>]
+  crew start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
+  crew ls [--json]
+  crew show [<id>] [--json]
+  crew stop <id>
+  crew attach <id>
+  crew feed [<id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]
+  crew check <name>
   crew msg post [--to <handle>]... [--file <path>] [--report <path>] [text]
   crew msg read [--all] [--since <seq>] [--from <handle>]
   crew ask "question" --choice <A> --choice <B> ...
   crew answer <qid> <choice> [--note <text>]
   crew brief
   crew roster
-  crew crew ls | show <name> | check <name>
   crew role ls | show <name>
-  crew daemon <id>
   crew tui <id>
 
+Canonical/advanced:
+  crew mission start | ls | show | stop | attach | feed
+  crew mission add-role <role> [--handle <h>] [--runtime <r>] [--task <text>] [--mission <id>]
+  crew mission remove-role <handle> [--mission <id>]
+  crew crew ls | show <name> | check <name>
+  crew daemon <id>          # internal; normally started by mission start
+
+Canonical forms such as "crew mission ls" and "crew crew check <name>" remain supported.
 Bare crew reuses the active mission in the current workspace, or starts the default pair crew if none is running.
 Use "crew --new" to force a new mission.
 `);

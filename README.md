@@ -25,7 +25,7 @@ crew 把一次协作运行称为一个 **mission**。每个 mission 包含：
 - daemon 观察事件日志和 Rex `program_status`，只在成员空闲时自动投递通知；
 - 支持 `crew ask` / `crew answer`，让成员把决策问题交给人类；
 - console 退出不会停止 mission；`crewd` 和成员仍会继续运行；
-- `crew mission stop <id>` 统一清理 mission 对应的 Rex session；
+- `crew stop <id>` 统一清理 mission 对应的 Rex session；
 - 编译后的单文件二进制可在干净 PATH 下自举，不要求宿主 PATH 中已有 `crew`。
 
 ## 运行要求
@@ -53,49 +53,55 @@ install -m 0755 dist/crew ~/.local/bin/crew
 
 ## 快速开始
 
-检查默认 `pair` crew：
-
-```bash
-crew crew check pair
-```
-
-最简单的方式是在目标工作区直接运行：
+在目标工作区直接运行：
 
 ```bash
 crew
 ```
 
-这会为当前工作区创建或复用 active mission，并聚焦 console。没有显式 goal 时，mission 会以“人在 console 中发送的第一条任务消息”为准。
+这会为当前工作区创建或复用 active mission，并聚焦 console。首次启动会自动校验 crew 配置；没有显式 goal 时，mission 会以“人在 console 中发送的第一条任务消息”为准。
 
-也可以显式创建 mission：
+如果要在启动时写入标题和 goal：
 
 ```bash
-crew mission start \
-  --crew pair \
-  --title "示例任务" \
-  --goal "请规划并实现一个小改动"
+crew --title "示例任务" --goal "请规划并实现一个小改动"
 ```
 
 默认 `pair` mission 通常有四个 Rex window：`console`、`crewd`、`planner`、`executor`。其中 `crewd` 窗口通常没有输出，这是正常的；不要手动关闭它，否则自动投递会停止。
 
 ## 常用命令
 
-```bash
-crew mission ls                  # 列出本地 mission
-crew mission show <id>           # 查看 mission 状态与警告
-crew tui <id>                    # 重新打开 console
-crew mission attach <id>         # focus 已有 console block
-crew mission stop <id>           # 停止并清理 mission session
+人常用：
 
-crew msg post --to planner "请继续"   # mission 内成员使用；mission 外通常需 --mission <id>
-crew msg read                    # 成员读取并确认未读消息
+```bash
+crew ls                          # 列出本地 mission
+crew show <id>                   # 查看 mission 状态与警告
+crew feed <id> --follow          # 跟随事件流
+crew attach <id>                 # focus 已有 console block
+crew tui <id>                    # console 已退出时重新打开 TUI
+crew stop <id>                   # 停止并清理 mission session
+```
+
+成员/agent 命令：
+
+```bash
+crew msg post --to planner "请继续"   # mission 外通常需 --mission <id>
+crew msg read                    # 读取并确认未读消息
 crew ask "选择哪个方案？" --choice A --choice B
 crew answer <qid> <n> --note "补充说明"
-
+crew brief                       # 查看角色、约定、花名册与目标
 crew roster                      # 查看成员花名册
-crew crew ls|show|check          # 查看或校验 crew 模板
+```
+
+配置检查：
+
+```bash
+crew check pair                  # 校验 crew；启动 mission 时也会自动校验
+crew crew ls|show                # 查看 crew 模板
 crew role ls|show                # 查看 role 配置
 ```
+
+`crew ls/show/stop/attach/feed/start` 是 `crew mission ...` 的简写，`crew check` 是 `crew crew check` 的简写；原 canonical 形式仍然支持。
 
 退出码约定：`0` 成功，`1` 被拒绝或运行错误，`2` 用法或引用错误，`3` Rex server 不可达。
 

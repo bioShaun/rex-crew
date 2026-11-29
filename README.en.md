@@ -25,7 +25,7 @@ The default crew template is `pair`: `planner` plans, decomposes, and independen
 - The daemon watches the event log and Rex `program_status`, and only delivers notices when a member is ready;
 - `crew ask` / `crew answer` let members escalate decisions to the human;
 - Closing the console does not stop the mission; `crewd` and members keep running;
-- `crew mission stop <id>` cleans up the mission's Rex session;
+- `crew stop <id>` cleans up the mission's Rex session;
 - The compiled single-file binary can bootstrap itself in a clean PATH and does not require a pre-existing `crew` executable in the host PATH.
 
 ## Requirements
@@ -53,49 +53,55 @@ The compiled binary prepends `dirname(process.execPath)` to the PATH of the cons
 
 ## Quick start
 
-Check the default `pair` crew:
-
-```bash
-crew crew check pair
-```
-
-The simplest entry point is to run this in the target workspace:
+Run this in the target workspace:
 
 ```bash
 crew
 ```
 
-This creates or reuses an active mission for the current workspace and focuses its console. If no explicit goal is provided, the mission treats the first task message sent by the human in the console as the goal.
+This creates or reuses an active mission for the current workspace and focuses its console. The first start validates the crew configuration automatically. If no explicit goal is provided, the mission treats the first task message sent by the human in the console as the goal.
 
-You can also create a mission explicitly:
+To provide a title and goal at startup:
 
 ```bash
-crew mission start \
-  --crew pair \
-  --title "Example task" \
-  --goal "Plan and implement a small change"
+crew --title "Example task" --goal "Plan and implement a small change"
 ```
 
 A default `pair` mission normally has four Rex windows: `console`, `crewd`, `planner`, and `executor`. The `crewd` window is normally blank; do not close it manually, or automatic delivery will stop.
 
 ## Common commands
 
-```bash
-crew mission ls                  # List local missions
-crew mission show <id>           # Show mission status and warnings
-crew tui <id>                    # Reopen the console
-crew mission attach <id>         # Focus the existing console block
-crew mission stop <id>           # Stop and clean up the mission session
+For the human operator:
 
-crew msg post --to planner "Please continue"   # Inside a mission; outside usually needs --mission <id>
-crew msg read                    # Read and acknowledge unread member messages
+```bash
+crew ls                          # List local missions
+crew show <id>                   # Show mission status and warnings
+crew feed <id> --follow          # Follow the event feed
+crew attach <id>                 # Focus the existing console block
+crew tui <id>                    # Reopen the TUI after the console has exited
+crew stop <id>                   # Stop and clean up the mission session
+```
+
+For mission members/agents:
+
+```bash
+crew msg post --to planner "Please continue"   # Outside a mission usually needs --mission <id>
+crew msg read                    # Read and acknowledge unread messages
 crew ask "Which option?" --choice A --choice B
 crew answer <qid> <n> --note "Additional context"
-
+crew brief                       # Show role, conventions, roster, and goal
 crew roster                      # Show the mission roster
-crew crew ls|show|check          # Inspect or validate crew templates
+```
+
+Configuration checks:
+
+```bash
+crew check pair                  # Validate a crew; mission startup also validates it automatically
+crew crew ls|show                # Inspect crew templates
 crew role ls|show                # Inspect role configuration
 ```
+
+`crew ls/show/stop/attach/feed/start` are short forms of `crew mission ...`, and `crew check` is short for `crew crew check`; the canonical forms remain supported.
 
 Exit codes: `0` success, `1` rejected or runtime error, `2` usage or reference error, `3` Rex server unreachable.
 
