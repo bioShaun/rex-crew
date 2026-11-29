@@ -97,11 +97,12 @@ Configuration checks:
 
 ```bash
 crew check pair                  # Validate a crew; mission startup also validates it automatically
-crew crew ls|show                # Inspect crew templates
+crew templates                   # List crew templates
+crew template pair               # Show the pair template
 crew role ls|show                # Inspect role configuration
 ```
 
-`crew ls/show/stop/attach/feed/start` are short forms of `crew mission ...`, and `crew check` is short for `crew crew check`; the canonical forms remain supported.
+The CLI exposes only the simple command forms above; the old `crew mission ...` and `crew crew ...` command groups have been removed.
 
 Exit codes: `0` success, `1` rejected or runtime error, `2` usage or reference error, `3` Rex server unreachable.
 

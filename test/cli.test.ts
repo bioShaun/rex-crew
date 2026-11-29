@@ -14,23 +14,23 @@ beforeEach(() => {
 });
 
 describe('CLI Commands (§6, §10)', () => {
-  it('crew crew ls / show / check', async () => {
-    // crew crew ls
+  it('crew templates / template / check', async () => {
+    // crew templates
     let logs: string[] = [];
     const origLog = console.log;
     console.log = (...args) => logs.push(args.join(' '));
     try {
-      const exitLs = await main(['crew', 'ls']);
+      const exitLs = await main(['templates']);
       expect(exitLs).toBe(0);
       expect(logs.some((l) => l.includes('pair'))).toBe(true);
 
       logs = [];
-      const exitShow = await main(['crew', 'show', 'pair']);
+      const exitShow = await main(['template', 'pair']);
       expect(exitShow).toBe(0);
       expect(logs.some((l) => l.includes('planner'))).toBe(true);
 
       logs = [];
-      const exitCheck = await main(['crew', 'check', 'pair']);
+      const exitCheck = await main(['check', 'pair']);
       expect(exitCheck).toBe(0);
       expect(logs.some((l) => l.includes('OK'))).toBe(true);
     } finally {
@@ -177,7 +177,7 @@ describe('CLI Commands (§6, §10)', () => {
     }
   });
 
-  it('crew mission start / ls / show / stop / attach CLI commands', async () => {
+  it('crew start / ls / show / stop / attach CLI commands', async () => {
     const crewHome = path.join(TEST_DIR, '.crew');
     const fakeRex = new FakeRexAdapter();
     const origEnv = { ...process.env };
@@ -192,7 +192,6 @@ describe('CLI Commands (§6, §10)', () => {
       logs = [];
       const codeStart = await main(
         [
-          'mission',
           'start',
           '--crew',
           'pair',
@@ -213,29 +212,29 @@ describe('CLI Commands (§6, §10)', () => {
 
       // 2. mission ls
       logs = [];
-      const codeLs = await main(['mission', 'ls'], fakeRex);
+      const codeLs = await main(['ls'], fakeRex);
       expect(codeLs).toBe(0);
       expect(logs.some((l) => l.includes(missionId))).toBe(true);
 
       // 3. mission show
       logs = [];
-      const codeShow = await main(['mission', 'show', missionId, '--json'], fakeRex);
+      const codeShow = await main(['show', missionId, '--json'], fakeRex);
       expect(codeShow).toBe(0);
       const showOut = JSON.parse(logs.join('\n'));
       expect(showOut.id).toBe(missionId);
       expect(showOut.status).toBe('active');
 
       // 4. mission attach
-      const codeAttach = await main(['mission', 'attach', missionId], fakeRex);
+      const codeAttach = await main(['attach', missionId], fakeRex);
       expect(codeAttach).toBe(0);
 
       // 5. mission stop
-      const codeStop = await main(['mission', 'stop', missionId], fakeRex);
+      const codeStop = await main(['stop', missionId], fakeRex);
       expect(codeStop).toBe(0);
 
       // Verify mission is stopped
       logs = [];
-      await main(['mission', 'show', missionId, '--json'], fakeRex);
+      await main(['show', missionId, '--json'], fakeRex);
       const showOutAfter = JSON.parse(logs.join('\n'));
       expect(showOutAfter.status).toBe('ended');
     } finally {
@@ -368,7 +367,7 @@ describe('CLI Commands (§6, §10)', () => {
       });
 
       await withCliCapture({ CREW_HOME: crewHome }, async (cap) => {
-        const code = await main(['mission', 'show', ctx.id], fakeRex);
+        const code = await main(['show', ctx.id], fakeRex);
         expect(code).toBe(0);
         expect(cap.out.some((l) => l.includes('State:   working'))).toBe(true);
         expect(cap.out.some((l) => l.includes('@planner') && l.includes('[working (synthesizing)]'))).toBe(true);
@@ -397,24 +396,24 @@ describe('CLI Commands (§6, §10)', () => {
       await withCliCapture({ CREW_HOME: crewHome }, async (cap) => {
         // 1. Text format
         cap.reset();
-        const codeText = await main(['mission', 'feed', ctx.id, '--from', 'planner'], fakeRex);
+        const codeText = await main(['feed', ctx.id, '--from', 'planner'], fakeRex);
         expect(codeText).toBe(0);
         expect(cap.out.some((l) => l.includes('Planner message'))).toBe(true);
 
         // 2. JSON format
         cap.reset();
-        const codeJson = await main(['mission', 'feed', ctx.id, '--json'], fakeRex);
+        const codeJson = await main(['feed', ctx.id, '--json'], fakeRex);
         expect(codeJson).toBe(0);
         const parsedLines = cap.out.map((l) => JSON.parse(l));
         expect(parsedLines.length).toBeGreaterThanOrEqual(4);
 
         // 3. Invalid --since argument returns 2
-        const codeBadSince = await main(['mission', 'feed', ctx.id, '--since', 'abc'], fakeRex);
+        const codeBadSince = await main(['feed', ctx.id, '--since', 'abc'], fakeRex);
         expect(codeBadSince).toBe(2);
       });
     });
 
-    it('mission add-role and remove-role with permission and roster updates', async () => {
+    it('add-role and remove-role with permission and roster updates', async () => {
       const crewHome = path.join(TEST_DIR, '.crew-add-remove');
       const fakeRex = new FakeRexAdapter();
       await fakeRex.newSession('crew-20261113-roles-cli', {
@@ -435,7 +434,7 @@ describe('CLI Commands (§6, §10)', () => {
         // 1. Permission check: planner cannot add-role (exitCode 1)
         process.env.CREW_HANDLE = 'planner';
         const codeDenied = await main(
-          ['mission', 'add-role', 'planner', '--handle', 'second_planner', '--mission', ctx.id],
+          ['add-role', 'planner', '--handle', 'second_planner', '--mission', ctx.id],
           fakeRex
         );
         expect(codeDenied).toBe(1);
@@ -443,7 +442,7 @@ describe('CLI Commands (§6, §10)', () => {
         // 2. Human adds role successfully
         process.env.CREW_HANDLE = 'human';
         const codeAdd = await main(
-          ['mission', 'add-role', 'planner', '--handle', 'second_planner', '--mission', ctx.id, '--task', 'Review PR'],
+          ['add-role', 'planner', '--handle', 'second_planner', '--mission', ctx.id, '--task', 'Review PR'],
           fakeRex
         );
         expect(codeAdd).toBe(0);
@@ -453,7 +452,7 @@ describe('CLI Commands (§6, §10)', () => {
         expect(codePost).toBe(0);
 
         // 4. Human removes role
-        const codeRemove = await main(['mission', 'remove-role', 'second_planner', '--mission', ctx.id], fakeRex);
+        const codeRemove = await main(['remove-role', 'second_planner', '--mission', ctx.id], fakeRex);
         expect(codeRemove).toBe(0);
 
         // 5. Roster outputs [left]

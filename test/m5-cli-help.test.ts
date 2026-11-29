@@ -1,6 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { main } from '../src/cli/cli-impl.js';
-import { FakeRexAdapter } from '../src/rex/fake.js';
 
 describe('M5 交付项 3: crew --help 与各子命令 --help 完整覆盖 (design.md §10, §12)', () => {
   let originalLog: typeof console.log;
@@ -30,7 +29,8 @@ describe('M5 交付项 3: crew --help 与各子命令 --help 完整覆盖 (desig
     const code1 = await main(['--help']);
     expect(code1).toBe(0);
     expect(stdoutLogs.join('\n')).toContain('Usage:');
-    expect(stdoutLogs.join('\n')).toContain('crew mission');
+    expect(stdoutLogs.join('\n')).toContain('crew start');
+    expect(stdoutLogs.join('\n')).toContain('crew check');
     expect(stdoutLogs.join('\n')).toContain('Bare crew reuses the active mission');
 
     stdoutLogs = [];
@@ -39,63 +39,39 @@ describe('M5 交付项 3: crew --help 与各子命令 --help 完整覆盖 (desig
     expect(stdoutLogs.join('\n')).toContain('Usage:');
   });
 
-  test('crew mission --help 与各 mission 二级子命令帮助', async () => {
-    // crew mission --help
-    const codeMission = await main(['mission', '--help']);
-    expect(codeMission).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew mission');
-    expect(stdoutLogs.join('\n')).toContain('start');
-    expect(stdoutLogs.join('\n')).toContain('ls');
+  test('高频 mission 命令均有独立 --help', async () => {
+    const cases: Array<[string, string]> = [
+      ['start', 'Usage: crew start'],
+      ['ls', 'Usage: crew ls'],
+      ['show', 'Usage: crew show'],
+      ['stop', 'Usage: crew stop'],
+      ['attach', 'Usage: crew attach'],
+      ['feed', 'Usage: crew feed'],
+      ['add-role', 'Usage: crew add-role'],
+      ['remove-role', 'Usage: crew remove-role'],
+    ];
 
-    // crew mission start --help
-    stdoutLogs = [];
-    const codeStart = await main(['mission', 'start', '--help']);
-    expect(codeStart).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew mission start');
-    expect(stdoutLogs.join('\n')).toContain('--crew');
-    expect(stdoutLogs.join('\n')).toContain('--title');
-
-    // crew mission ls --help
-    stdoutLogs = [];
-    const codeLs = await main(['mission', 'ls', '--help']);
-    expect(codeLs).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew mission ls');
-
-    // crew mission show --help
-    stdoutLogs = [];
-    const codeShow = await main(['mission', 'show', '--help']);
-    expect(codeShow).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew mission show');
-
-    // crew mission stop --help
-    stdoutLogs = [];
-    const codeStop = await main(['mission', 'stop', '--help']);
-    expect(codeStop).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew mission stop');
-
-    // crew mission attach --help
-    stdoutLogs = [];
-    const codeAttach = await main(['mission', 'attach', '--help']);
-    expect(codeAttach).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew mission attach');
+    for (const [command, usage] of cases) {
+      stdoutLogs = [];
+      const code = await main([command, '--help']);
+      expect(code).toBe(0);
+      expect(stdoutLogs.join('\n')).toContain(usage);
+    }
   });
 
   test('crew msg --help 与 msg post/read 二级帮助', async () => {
-    // crew msg --help
     const codeMsg = await main(['msg', '--help']);
     expect(codeMsg).toBe(0);
     expect(stdoutLogs.join('\n')).toContain('Usage: crew msg');
     expect(stdoutLogs.join('\n')).toContain('post');
     expect(stdoutLogs.join('\n')).toContain('read');
 
-    // crew msg post --help
     stdoutLogs = [];
     const codePost = await main(['msg', 'post', '--help']);
     expect(codePost).toBe(0);
     expect(stdoutLogs.join('\n')).toContain('Usage: crew msg post');
     expect(stdoutLogs.join('\n')).toContain('--to');
 
-    // crew msg read --help
     stdoutLogs = [];
     const codeRead = await main(['msg', 'read', '--help']);
     expect(codeRead).toBe(0);
@@ -126,40 +102,22 @@ describe('M5 交付项 3: crew --help 与各子命令 --help 完整覆盖 (desig
     expect(stdoutLogs.join('\n')).toContain('Usage: crew roster');
   });
 
-  test('crew crew --help 与 crew role --help 及其二级命令帮助', async () => {
-    const codeCrew = await main(['crew', '--help']);
-    expect(codeCrew).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew crew');
+  test('crew template 与 crew role 帮助', async () => {
+    const cases: Array<[string[], string]> = [
+      [['templates', '--help'], 'Usage: crew templates'],
+      [['template', '--help'], 'Usage: crew template <name>'],
+      [['check', '--help'], 'Usage: crew check <name>'],
+      [['role', '--help'], 'Usage: crew role'],
+      [['role', 'ls', '--help'], 'Usage: crew role ls'],
+      [['role', 'show', '--help'], 'Usage: crew role show'],
+    ];
 
-    stdoutLogs = [];
-    const codeCrewLs = await main(['crew', 'ls', '--help']);
-    expect(codeCrewLs).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew crew ls');
-
-    stdoutLogs = [];
-    const codeCrewShow = await main(['crew', 'show', '--help']);
-    expect(codeCrewShow).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew crew show');
-
-    stdoutLogs = [];
-    const codeCrewCheck = await main(['crew', 'check', '--help']);
-    expect(codeCrewCheck).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew crew check');
-
-    stdoutLogs = [];
-    const codeRole = await main(['role', '--help']);
-    expect(codeRole).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew role');
-
-    stdoutLogs = [];
-    const codeRoleLs = await main(['role', 'ls', '--help']);
-    expect(codeRoleLs).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew role ls');
-
-    stdoutLogs = [];
-    const codeRoleShow = await main(['role', 'show', '--help']);
-    expect(codeRoleShow).toBe(0);
-    expect(stdoutLogs.join('\n')).toContain('Usage: crew role show');
+    for (const [args, usage] of cases) {
+      stdoutLogs = [];
+      const code = await main(args);
+      expect(code).toBe(0);
+      expect(stdoutLogs.join('\n')).toContain(usage);
+    }
   });
 
   test('crew daemon 与 crew tui --help', async () => {

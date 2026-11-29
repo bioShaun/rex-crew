@@ -180,15 +180,19 @@ export async function main(args: string[], rexAdapter?: RexAdapter): Promise<num
     switch (sub) {
       case 'check':
         return await handleCrew(['check', ...args.slice(1)]);
+      case 'templates':
+        return await handleCrew(['ls', ...args.slice(1)]);
+      case 'template':
+        return await handleCrew(['show', ...args.slice(1)]);
       case 'start':
       case 'ls':
       case 'show':
       case 'stop':
       case 'attach':
       case 'feed':
+      case 'add-role':
+      case 'remove-role':
         return await handleMission([sub, ...args.slice(1)], rex);
-      case 'crew':
-        return await handleCrew(args.slice(1));
       case 'role':
         return await handleRole(args.slice(1));
       case 'roster':
@@ -201,8 +205,6 @@ export async function main(args: string[], rexAdapter?: RexAdapter): Promise<num
         return await handleAsk(args.slice(1));
       case 'answer':
         return await handleAnswer(args.slice(1));
-      case 'mission':
-        return await handleMission(args.slice(1), rex);
       case 'daemon':
         return await handleDaemon(args.slice(1));
       case 'tui':
@@ -410,6 +412,8 @@ Usage:
   crew stop <id>
   crew attach <id>
   crew feed [<id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]
+  crew add-role <role> [--handle <h>] [--runtime <r>] [--task <text>] [--mission <id>]
+  crew remove-role <handle> [--mission <id>]
   crew check <name>
   crew msg post [--to <handle>]... [--file <path>] [--report <path>] [text]
   crew msg read [--all] [--since <seq>] [--from <handle>]
@@ -417,32 +421,22 @@ Usage:
   crew answer <qid> <choice> [--note <text>]
   crew brief
   crew roster
+  crew templates
+  crew template <name>
   crew role ls | show <name>
   crew tui <id>
+  crew daemon <id>          # internal; normally started by crew start
 
-Canonical/advanced:
-  crew mission start | ls | show | stop | attach | feed
-  crew mission add-role <role> [--handle <h>] [--runtime <r>] [--task <text>] [--mission <id>]
-  crew mission remove-role <handle> [--mission <id>]
-  crew crew ls | show <name> | check <name>
-  crew daemon <id>          # internal; normally started by mission start
-
-Canonical forms such as "crew mission ls" and "crew crew check <name>" remain supported.
 Bare crew reuses the active mission in the current workspace, or starts the default pair crew if none is running.
 Use "crew --new" to force a new mission.
 `);
 }
 
-// ------------------- crew crew ... -------------------
+// ------------------- crew template helpers ... -------------------
 async function handleCrew(args: string[]): Promise<number> {
   const op = args[0];
   if (!op || op === '--help' || op === '-h') {
-    console.log(`Usage: crew crew <subcommand> [options]
-
-Subcommands:
-  ls                  List available crew templates
-  show <name>         Show configuration of a crew template
-  check <name>        Validate a crew configuration
+    console.log(`Usage: crew templates | crew template <name> | crew check <name>
 `);
     return 0;
   }
@@ -450,10 +444,10 @@ Subcommands:
 
   if (op === 'ls') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log('Usage: crew crew ls');
+      console.log('Usage: crew templates');
       return 0;
     }
-    rejectAllArgs(args.slice(1), 'Usage: crew crew ls');
+    rejectAllArgs(args.slice(1), 'Usage: crew templates');
     for (const [name, cfg] of bundle.crews.entries()) {
       console.log(`${name.padEnd(16)} ${cfg.description || ''}`);
     }
@@ -462,10 +456,10 @@ Subcommands:
 
   if (op === 'show') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log('Usage: crew crew show <name>');
+      console.log('Usage: crew template <name>');
       return 0;
     }
-    const name = parseExactlyOnePositional(args.slice(1), 'Usage: crew crew show <name>', 'crew name');
+    const name = parseExactlyOnePositional(args.slice(1), 'Usage: crew template <name>', 'crew name');
     const crew = bundle.crews.get(name);
     if (!crew) {
       console.error(`Crew "${name}" not found.`);
@@ -484,10 +478,10 @@ Subcommands:
 
   if (op === 'check') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log('Usage: crew crew check <name>');
+      console.log('Usage: crew check <name>');
       return 0;
     }
-    const name = parseExactlyOnePositional(args.slice(1), 'Usage: crew crew check <name>', 'crew name');
+    const name = parseExactlyOnePositional(args.slice(1), 'Usage: crew check <name>', 'crew name');
     try {
       const resolved = validateCrew(name, bundle);
       console.log(`OK: Crew "${resolved.name}" is valid (${resolved.members.length} members).`);
@@ -1062,28 +1056,18 @@ Options:
   return 0;
 }
 
-// ------------------- crew mission ... -------------------
+// ------------------- mission commands ... -------------------
 async function handleMission(args: string[], rex: RexAdapter): Promise<number> {
   const op = args[0];
   if (!op || op === '--help' || op === '-h') {
-    console.log(`Usage: crew mission <subcommand> [options]
-
-Subcommands:
-  start        Start a new mission
-  ls           List all missions
-  show         Show mission details and recent warnings
-  stop         Stop a mission
-  attach       Focus to mission console in Rex
-  feed         View or follow mission events feed
-  add-role     Add a new role member to the running mission
-  remove-role  Remove a role member from the running mission
+    console.log(`Usage: crew start | ls | show | stop | attach | feed | add-role | remove-role
 `);
     return 0;
   }
 
   if (op === 'start') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
+      console.log(`Usage: crew start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
 
 Options:
   --crew <name>       Crew template name (e.g. pair)
@@ -1095,7 +1079,7 @@ Options:
 `);
       return 0;
     }
-    const usage = 'Usage: crew mission start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]';
+    const usage = 'Usage: crew start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]';
     let crewName = '';
     let title = '';
     let goal = '';
@@ -1152,14 +1136,14 @@ Options:
 
   if (op === 'ls') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission ls [--json]
+      console.log(`Usage: crew ls [--json]
 
 Options:
   --json              Output list as JSON
 `);
       return 0;
     }
-    const usage = 'Usage: crew mission ls [--json]';
+    const usage = 'Usage: crew ls [--json]';
     let asJson = false;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
@@ -1195,14 +1179,14 @@ Options:
 
   if (op === 'show') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission show [<id>] [--json]
+      console.log(`Usage: crew show [<id>] [--json]
 
 Options:
   --json              Output mission details as JSON
 `);
       return 0;
     }
-    const usage = 'Usage: crew mission show [<id>] [--json]';
+    const usage = 'Usage: crew show [<id>] [--json]';
     let asJson = false;
     const positional: string[] = [];
     for (let i = 1; i < args.length; i++) {
@@ -1269,14 +1253,14 @@ Options:
 
   if (op === 'stop') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission stop <id>
+      console.log(`Usage: crew stop <id>
 
 Arguments:
   <id>                Mission ID to stop
 `);
       return 0;
     }
-    const usage = 'Usage: crew mission stop <id>';
+    const usage = 'Usage: crew stop <id>';
     const positional: string[] = [];
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
@@ -1294,14 +1278,14 @@ Arguments:
 
   if (op === 'attach') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission attach <id>
+      console.log(`Usage: crew attach <id>
 
 Arguments:
   <id>                Mission ID to attach
 `);
       return 0;
     }
-    const usage = 'Usage: crew mission attach <id>';
+    const usage = 'Usage: crew attach <id>';
     const positional: string[] = [];
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
@@ -1318,7 +1302,7 @@ Arguments:
 
   if (op === 'feed') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission feed [<id>] [--mission <id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]
+      console.log(`Usage: crew feed [<id>] [--mission <id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]
 
 Options:
   --mission <id>      Target mission ID
@@ -1330,7 +1314,7 @@ Options:
 `);
       return 0;
     }
-    const usage = 'Usage: crew mission feed [<id>] [--mission <id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]';
+    const usage = 'Usage: crew feed [<id>] [--mission <id>] [--follow] [--types <t1,t2>] [--from <handle>] [--since <seq>] [--json]';
     let missionId: string | undefined;
     let follow = false;
     let types: string[] | undefined;
@@ -1448,7 +1432,7 @@ Options:
 
   if (op === 'add-role') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission add-role <role> [--mission <id>] [--handle <h>] [--runtime <r>] [--task <text>] [--arg <arg>]...
+      console.log(`Usage: crew add-role <role> [--mission <id>] [--handle <h>] [--runtime <r>] [--task <text>] [--arg <arg>]...
 
 Arguments:
   <role>              Role name to add
@@ -1464,7 +1448,7 @@ Options:
       return 0;
     }
 
-    const usage = 'Usage: crew mission add-role <role> [--mission <id>] [--handle <h>] [--runtime <r>] [--task <text>] [--arg <arg>]...';
+    const usage = 'Usage: crew add-role <role> [--mission <id>] [--handle <h>] [--runtime <r>] [--task <text>] [--arg <arg>]...';
     let explicitMissionId: string | undefined;
     let missionId: string | undefined;
     let role = '';
@@ -1507,7 +1491,7 @@ Options:
       }
     }
 
-    requireWriteMissionContext(explicitMissionId, 'crew mission add-role', usage);
+    requireWriteMissionContext(explicitMissionId, 'crew add-role', usage);
     ({ missionId, target: role } = resolvePositionalTarget(positional, missionId, role, usage));
 
     if (!role) {
@@ -1531,7 +1515,7 @@ Options:
 
   if (op === 'remove-role') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log(`Usage: crew mission remove-role <handle> [--mission <id>]
+      console.log(`Usage: crew remove-role <handle> [--mission <id>]
 
 Arguments:
   <handle>            Handle of the member to remove
@@ -1542,7 +1526,7 @@ Options:
       return 0;
     }
 
-    const usage = 'Usage: crew mission remove-role <handle> [--mission <id>]';
+    const usage = 'Usage: crew remove-role <handle> [--mission <id>]';
     let explicitMissionId: string | undefined;
     let missionId: string | undefined;
     let targetHandle = '';
@@ -1564,7 +1548,7 @@ Options:
       }
     }
 
-    requireWriteMissionContext(explicitMissionId, 'crew mission remove-role', usage);
+    requireWriteMissionContext(explicitMissionId, 'crew remove-role', usage);
     ({ missionId, target: targetHandle } = resolvePositionalTarget(positional, missionId, targetHandle, usage));
 
     if (!targetHandle) {

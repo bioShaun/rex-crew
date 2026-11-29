@@ -110,8 +110,8 @@ describe('B2 CLI contract: mission targeting, argument validation, Rex availabil
     { name: 'msg post', args: ['msg', 'post', 'hello outside mission'] },
     { name: 'ask', args: ['ask', 'Need a decision outside mission?'] },
     { name: 'answer', args: ['answer', '1', 'yes'] },
-    { name: 'mission add-role', args: ['mission', 'add-role', 'planner', '--handle', 'outside_planner'] },
-    { name: 'mission remove-role', args: ['mission', 'remove-role', 'planner'] },
+    { name: 'add-role', args: ['add-role', 'planner', '--handle', 'outside_planner'] },
+    { name: 'remove-role', args: ['remove-role', 'planner'] },
   ];
 
   for (const writeCase of writeCases) {
@@ -251,7 +251,7 @@ describe('B2 CLI contract: mission targeting, argument validation, Rex availabil
     const crewHome = path.join(TEST_ROOT, 'rex-ls-home');
     const ctx = createPairMission('20261128-b2-rex-ls', workspace, crewHome);
 
-    const res = await runCli(['mission', 'ls', '--json'], {
+    const res = await runCli(['ls', '--json'], {
       rex: new UnreachableRexAdapter(),
       env: { CREW_HOME: crewHome },
     });
@@ -279,7 +279,7 @@ describe('B2 CLI contract: mission targeting, argument validation, Rex availabil
     const crewHome = path.join(TEST_ROOT, 'rex-show-home');
     const ctx = createPairMission('20261128-b2-rex-show', workspace, crewHome);
 
-    const res = await runCli(['mission', 'show', ctx.id, '--json'], {
+    const res = await runCli(['show', ctx.id, '--json'], {
       rex: new UnreachableRexAdapter(),
       env: { CREW_HOME: crewHome },
     });
@@ -409,7 +409,6 @@ describe('B2 CLI contract: mission targeting, argument validation, Rex availabil
   it('mission start with a nonexistent --goal-file exits 2 as a usage/reference error', async () => {
     const missingGoal = path.join(TEST_ROOT, 'missing-goal.md');
     const res = await runCli([
-      'mission',
       'start',
       '--crew',
       'pair',

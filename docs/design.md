@@ -60,7 +60,7 @@ Planner、Executor、Reviewer 等都是**角色（role）**，由用户自定义
 ```
 
 - **一个 mission 对应一个 Rex session**（方案 A）。在 Rex.app 里切窗口标签即可看各成员；结束时 `rex kill` 一次清干净。
-- **console 不承担投递**：在 console 按 Ctrl+C 只结束 console 这个 block，`crewd` 与成员 block 仍在同一个 Rex session 里继续运行、投递照旧（Runner 的 app/runnerd 分离原则）。要停止整个 mission 用 `crew mission stop <id>`（等于 `rex kill`）；重开 console 则在 mission 的 cwd 下（或设好 `CREW_HOME`）运行 `crew tui <id>`。
+- **console 不承担投递**：在 console 按 Ctrl+C 只结束 console 这个 block，`crewd` 与成员 block 仍在同一个 Rex session 里继续运行、投递照旧（Runner 的 app/runnerd 分离原则）。要停止整个 mission 用 `crew stop <id>`（等于 `rex kill`）；重开 console 则在 mission 的 cwd 下（或设好 `CREW_HOME`）运行 `crew tui <id>`。
 - **`crewd` 单独占一个窗口**，是因为 Rex 目前没有隐藏/后台 block 的能力，而 daemon 又必须与 console 分开（合在一起会让退出 console 连带停掉投递）。该窗口只跑 daemon、默认不输出任何内容，空白不代表异常。
 - **daemon 每个 mission 一个**，用 `daemon.lock`（flock）保证单实例；崩溃后重启从日志重建全部状态。
 - 三个程序共用同一个二进制 `crew` 和同一个核心库（事件、收件箱、配置），事件 schema 只定义一处。
@@ -114,7 +114,7 @@ command = "devin"
 command = "claude"
 ```
 
-校验（`crew check <name>`（等价于 `crew crew check <name>`）与 `mission start` 都执行）：至少 1 个 slot；handle 唯一且合法、不用保留字；role、runtime 可解析；runtime 命令在 PATH 中。**不自动添加任何权限放宽参数**：要不要用 bypass 模式，由用户写进 role 或 slot 的 `args`。
+校验（`crew check <name>` 与 `crew start` 都执行）：至少 1 个 slot；handle 唯一且合法、不用保留字；role、runtime 可解析；runtime 命令在 PATH 中。**不自动添加任何权限放宽参数**：要不要用 bypass 模式，由用户写进 role 或 slot 的 `args`。
 
 ### 4.3 默认 crew `pair`
 
@@ -310,17 +310,17 @@ crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir
 crew start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
 crew ls | show <id> [--json] | stop <id> | attach <id> | feed [<id>]
 crew check <name>
-crew mission add-role | remove-role <handle> --mission <id>       # 仅 human；remove-role 契约见下
+crew add-role <role> [--mission <id>] | remove-role <handle> [--mission <id>]   # 仅 human；remove-role 契约见下
 crew msg post | read | (同 §6)          # 在 mission 外使用需 --mission <id>；人默认以 human 身份发送
 crew ask | answer <qid> <n> [--note t]
 crew brief | roster
-crew crew ls | show <name> | check <name>
+crew templates | template <name> | check <name>
 crew role ls | show <name>
-crew daemon <mission>                   # 一般由 mission start 拉起
+crew daemon <mission>                   # 一般由 crew start 拉起
 crew tui <mission>
 ```
 
-`crew start/ls/show/stop/attach/feed` 分别是 `crew mission start/ls/show/stop/attach/feed` 的高频简写；`crew check <name>` 是 `crew crew check <name>` 的简写。简写只是转发，参数、退出码与 canonical 形式一致；`crew mission ...` 与 `crew crew ...` 原形式继续支持。`attach` 表示 rex focus 到已有 block，不重建 console。
+CLI 只保留简单命令形式：mission 操作直接使用 `crew start/ls/show/stop/attach/feed/add-role/remove-role`，crew 模板操作使用 `crew templates`、`crew template <name>`、`crew check <name>`。旧的 `crew mission ...` 与 `crew crew ...` 命令组已移除，不再作为兼容入口。`attach` 表示 rex focus 到已有 block，不重建 console。
 
 退出码沿用 Runner：`0` 成功；`1` 被拒绝或运行错误；`2` 用法或引用错误；`3` Rex server 不可达。
 
@@ -364,7 +364,7 @@ test/          与 src 对应；用 bun test
 每个涉及行为变更的里程碑都要求：**先只写测试并运行，在报告里贴出失败输出**（失败原因必须是缺少该行为，而不是语法或导入错误），再写实现并贴出通过输出。缺少红灯输出不予验收。
 
 ### M1 核心库与成员命令（不碰 Rex）
-交付：`core/*`、`crew msg post|read`、`crew ask|answer`、`crew brief|roster`、`crew crew|role ls|show|check`、默认配置 `pair`。
+交付：`core/*`、`crew msg post|read`、`crew ask|answer`、`crew brief|roster`、`crew templates|template|check`、`crew role ls|show`、默认配置 `pair`。
 验收（全部为自动测试）：
 - 并发追加：2 个进程各追加 200 条，结果 400 行全部可解析，`seq` 为 1..400 且无重复。
 - 残缺尾行：人为写入半行后再追加，半行被修复，新事件可读。

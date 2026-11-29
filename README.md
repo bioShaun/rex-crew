@@ -97,11 +97,12 @@ crew roster                      # 查看成员花名册
 
 ```bash
 crew check pair                  # 校验 crew；启动 mission 时也会自动校验
-crew crew ls|show                # 查看 crew 模板
+crew templates                   # 列出 crew 模板
+crew template pair               # 查看 pair 模板
 crew role ls|show                # 查看 role 配置
 ```
 
-`crew ls/show/stop/attach/feed/start` 是 `crew mission ...` 的简写，`crew check` 是 `crew crew check` 的简写；原 canonical 形式仍然支持。
+CLI 只提供上述简单命令形式；旧的 `crew mission ...` 与 `crew crew ...` 命令组已移除。
 
 退出码约定：`0` 成功，`1` 被拒绝或运行错误，`2` 用法或引用错误，`3` Rex server 不可达。
 

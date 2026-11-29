@@ -195,7 +195,7 @@ describe('M5 交付项 1 & 2: Settled 状态与 RECENT WARNINGS (design.md §8.2
       expect(detail.warnings![1].handle).toBe('planner');
     });
 
-    test('CLI crew mission show 在控制台友好展示 RECENT WARNINGS 区块', async () => {
+    test('CLI crew show 在控制台友好展示 RECENT WARNINGS 区块', async () => {
       const fakeRex = new FakeRexAdapter();
       const missionRes = await startMission(
         {
@@ -226,7 +226,7 @@ describe('M5 交付项 1 & 2: Settled 状态与 RECENT WARNINGS (design.md §8.2
 
       try {
         process.env.CREW_HOME = crewHome;
-        const code = await main(['mission', 'show', missionRes.context.id], fakeRex);
+        const code = await main(['show', missionRes.context.id], fakeRex);
         expect(code).toBe(0);
 
         const output = logs.join('\n');
@@ -241,7 +241,7 @@ describe('M5 交付项 1 & 2: Settled 状态与 RECENT WARNINGS (design.md §8.2
       }
     });
 
-    test('CLI crew mission show 当无警告时友好提示 (None)', async () => {
+    test('CLI crew show 当无警告时友好提示 (None)', async () => {
       const fakeRex = new FakeRexAdapter();
       const missionRes = await startMission(
         {
@@ -260,7 +260,7 @@ describe('M5 交付项 1 & 2: Settled 状态与 RECENT WARNINGS (design.md §8.2
 
       try {
         process.env.CREW_HOME = crewHome;
-        const code = await main(['mission', 'show', missionRes.context.id], fakeRex);
+        const code = await main(['show', missionRes.context.id], fakeRex);
         expect(code).toBe(0);
 
         const output = logs.join('\n');

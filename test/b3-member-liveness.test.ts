@@ -213,14 +213,14 @@ describe('B3 成员存活与 mission 状态（D1/D3/D18，design §7/§8/§13 F1
         expect(rosterOut).toContain('[left]');
 
         cap.reset();
-        const showTextCode = await main(['mission', 'show', missionRes.context.id], fakeRex);
+        const showTextCode = await main(['show', missionRes.context.id], fakeRex);
         const showText = cap.out.join('\n');
         expect(showTextCode).toBe(0);
         expect(showText).toContain('@executor');
         expect(showText).toContain('[left]');
 
         cap.reset();
-        const showJsonCode = await main(['mission', 'show', missionRes.context.id, '--json'], fakeRex);
+        const showJsonCode = await main(['show', missionRes.context.id, '--json'], fakeRex);
         expect(showJsonCode).toBe(0);
         const parsed = JSON.parse(cap.out.join('\n'));
         expect(parsed.roster.find((m: any) => m.handle === 'executor')?.left).toBe(true);
