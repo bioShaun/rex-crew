@@ -40,6 +40,8 @@ export function buildMemberBriefContent(params: {
   conventionsContent: string;
   rosterSummary: string;
   goal: string;
+  missionDir: string;
+  artifactsDir: string;
   task?: string;
 }): string {
   const parts = [
@@ -54,6 +56,11 @@ export function buildMemberBriefContent(params: {
     '',
     '# Goal',
     params.goal.trim(),
+    '',
+    '# Paths',
+    `Mission dir: ${params.missionDir}`,
+    `Artifacts: ${params.artifactsDir}`,
+    `CREW_ARTIFACTS: ${params.artifactsDir}`,
     '',
   ];
 
@@ -255,6 +262,8 @@ export function createMissionDir(options: {
       conventionsContent: resolvedCrew.conventionsContent || '',
       rosterSummary,
       goal: options.goal,
+      missionDir,
+      artifactsDir,
     });
 
     fs.writeFileSync(path.join(memberBriefDir, 'brief.md'), briefContent);
@@ -835,6 +844,7 @@ function buildMemberBlockEnv(
     CREW_HOME: crewHome,
     CREW_MISSION: missionId,
     CREW_HANDLE: handle,
+    CREW_ARTIFACTS: path.join(crewHome, 'missions', missionId, 'artifacts'),
   };
   if (process.env.TCUNI_API_KEY) env.TCUNI_API_KEY = process.env.TCUNI_API_KEY;
   // design §6：PATH 前置 crew 的 bin 目录（编译模式为 dirname(process.execPath)，
@@ -1116,6 +1126,8 @@ export async function addRoleToMission(
     conventionsContent: missionData.crew?.conventionsContent || '',
     rosterSummary,
     goal,
+    missionDir: ctx.missionDir,
+    artifactsDir: ctx.artifactsDir,
     task: options.task,
   });
 

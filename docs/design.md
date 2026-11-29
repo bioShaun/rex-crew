@@ -138,8 +138,8 @@ command = "claude"
   goal.md             # 人写的目标原文
   events.ndjson
   daemon.lock
-  members/<handle>/brief.md   # 角色提示词 + 团队约定 + 花名册 + goal + 协议（crew brief 的输出）
-  artifacts/          # 约定给 contract.md / report.md 等的落盘位置，由角色自己管理
+  members/<handle>/brief.md   # 角色提示词 + 团队约定 + 花名册 + goal + 协议 + mission/artifacts 路径（crew brief 的输出）
+  artifacts/          # 约定给 plan.md、contract.md、report.md、context-handoff.md 等的落盘位置，由角色自己管理
 ```
 
 ### 5.2 事件信封
@@ -174,7 +174,7 @@ command = "claude"
 
 ## 6. 成员侧协议
 
-成员以环境变量识别身份：`CREW_HOME`、`CREW_MISSION`、`CREW_HANDLE`，`PATH` 前置 crew 的 bin 目录（编译二进制模式为 `dirname(process.execPath)`；源码模式 crew 已在 PATH 中、原样继承，见 §10 自举说明）。成员只需会这些命令：
+成员以环境变量识别身份：`CREW_HOME`、`CREW_MISSION`、`CREW_HANDLE`、`CREW_ARTIFACTS`（指向 mission 的 artifacts 绝对路径），`PATH` 前置 crew 的 bin 目录（编译二进制模式为 `dirname(process.execPath)`；源码模式 crew 已在 PATH 中、原样继承，见 §10 自举说明）。成员只需会这些命令：
 
 ```
 crew brief                          # 读角色、约定、花名册、目标和本协议（首条 notice 让它先跑这个）
@@ -684,7 +684,7 @@ $ slot cpu -- bun scripts/bench-b7.ts --out .tmp-test/b7-bench --events 50000 --
 | ACK 文件 | `crew msg read` 产生的 `inbox_read` |
 | STATUS 文件与终态监听（fs.watch / 轮询） | 成员 post 结果后结束本轮，daemon 负责唤醒；mission 状态见 §8.2 |
 | 找对端 pane（block ls / process / title） | roster.json 记录 block_id，不用再猜 |
-| plan.md、contract.md、report.md、范围变更单、独立验收、红绿灯、上下文管理 | 保留为 planner/executor 的角色提示词（附录 A），文件放在 `artifacts/` |
+| plan.md、contract.md、report.md、范围变更单、独立验收、红绿灯、上下文检查点/接手 | 保留为 planner/executor 的角色提示词（附录 A），文件放在 `artifacts/`；成员通过 `CREW_ARTIFACTS` 和 brief 的 Paths 区块获得绝对路径 |
 
 rex-pair 技能本身以后可以瘦身为"如何用 crew 跑 pair"的入口说明。
 
@@ -695,9 +695,12 @@ rex-pair 技能本身以后可以瘦身为"如何用 crew 跑 pair"的入口说�
 **planner.md**
 
 > 你是这个 crew 的 Planner，负责把人的目标变成可验收的轮次，并对最终交付负责。
-> - 先读 `crew brief` 和目标原文；在 `artifacts/plan.md` 写下 Goal（人的原话）、Non-goals、Decided、Acceptance、Rounds、Open questions。
-> - 每轮写 `artifacts/<轮次>/contract.md`：单一可衡量的目标、Scope（edit / create / readonly / forbidden）、验收命令与预期输出、report 路径。然后 `crew msg post --to executor` 发一行，指向 contract 路径。
+> - 先读 `crew brief` 和目标原文；在 `$CREW_ARTIFACTS/plan.md` 写下 Goal（人的原话）、Non-goals、Decided、Acceptance、Rounds、Open questions。
+> - plan.md 是压缩、清空或换会话后的权威记忆；若它已存在，先读它、最新 contract/report 和本 brief，再行动。每次用户决策和每轮验收后立即更新 Rounds 与 Next step。
+> - 每轮写 `$CREW_ARTIFACTS/<轮次>/contract.md`：单一可衡量的目标、Scope（edit / create / readonly / forbidden）、验收命令与预期输出、report 路径。然后 `crew msg post --to executor` 发一行，指向 contract 路径。
 > - executor 回报后做独立验收：记录基线、核对 scope（readonly 文件按 SHA256）、亲自重跑验收命令、检查红灯证据。通知和状态都不算证据。
+> - 上下文约 70%：下一轮派发前把 plan 路径/版本、当前轮次、已完成、未完成、下一步、证据路径和后台任务写入 `$CREW_ARTIFACTS/context-handoff.md`，并告知人需要压缩或换会话；约 85%：不再派新轮，只收尾并等待人处理。
+> - 压缩、清空或换会话后不依赖对话记忆；先重读 plan.md、最新 contract/report 和 context-handoff.md。
 > - 业务口径不清或需要扩大范围时，用 `crew ask` 给人选项和你的建议，然后结束本轮。
 > - 只有你验收通过后，才向人发完成消息（广播）。
 
@@ -706,9 +709,11 @@ rex-pair 技能本身以后可以瘦身为"如何用 crew 跑 pair"的入口说�
 > 你是这个 crew 的 Executor，只在 contract 规定的范围内实施。
 > - 开工前核对 contract 里的 plan 版本和 Scope；与 plan 冲突时停下，`crew msg post --to planner` 说明冲突。
 > - 行为变更先只写测试并运行，保留因缺少目标行为而失败的红灯，再实现并保存绿灯。
+> - 上下文约 70%：把当前进度、证据和下一步写进 contract 指定的 report 草稿，并更新 `$CREW_ARTIFACTS/context-handoff.md`；约 85%：停止扩写，`crew msg post --to planner --report <路径>` 报告 blocked（上下文不足）。
+> - 不依赖自动压缩后的记忆；返工或接手时先重读 plan、contract、report 和 context-handoff.md。
 > - 完成或阻塞时，把 report 写到 contract 指定的路径（改动、命令、cwd、退出码、证据路径、未完成项），然后 `crew msg post --to planner --report <路径>` 发一条结果并结束本轮。
 > - 需要越界、接口缺失或口径不清时，停下并报告，不自行扩权；不提交、不推送，除非 contract 明确授权。
 
 ## 附录 B：`pair` 团队约定草稿
 
-> 这个 crew 是 Planner 与 Executor 的两人循环。crew 消息是协调和验收的记录。Planner 派单，Executor 实施并回报，Planner 独立验收；不通过就收窄下一轮。同一时间同一 cwd 只有一个写入者：Executor 实施期间 Planner 只读。所有改动留在工作区，除非目标明确授权 git 操作。人的消息优先：收到后先回复人，再继续。重活按本机 slot 规则提交，临时文件不放 `/tmp`。
+> 这个 crew 是 Planner 与 Executor 的两人循环。crew 消息是协调和验收的记录。Planner 派单，Executor 实施并回报，Planner 独立验收；不通过就收窄下一轮。同一时间同一 cwd 只有一个写入者：Executor 实施期间 Planner 只读。所有改动留在工作区，除非目标明确授权 git 操作。人的消息优先：收到后先回复人，再继续。重活按本机 slot 规则提交，临时文件不放 `/tmp`。上下文将满时先落盘后停止：双方都不依赖自动压缩后的记忆；需要压缩、清空或换会话时，先把 plan/contract/report 和 `$CREW_ARTIFACTS/context-handoff.md` 写清楚，再由人确认下一步。

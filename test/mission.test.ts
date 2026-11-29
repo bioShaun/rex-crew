@@ -98,6 +98,8 @@ describe('mission.ts (§5 Mission Directory Layout & Lifecycle)', () => {
         conventionsContent: 'Two-person review loop.',
         rosterSummary: '- @reviewer (Reviewer, pi)',
         goal: 'Review recent PR',
+        missionDir: '/mission/dir',
+        artifactsDir: '/mission/dir/artifacts',
         task: 'Focus on security flaws in auth module',
       });
 
