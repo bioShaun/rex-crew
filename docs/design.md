@@ -270,6 +270,19 @@ P1 真机探针只验证界面命令与显示格式，不做自动清理实现�
 
 P2 已把上述能力声明进 `runtimes.toml`：`clear_command`、`clear_confirm`、`clear_success`、`compact_command`、`compact_confirm`、`context_command`、`context_probe`。这些字段经 `ResolvedMember.contextManagement` 类型化传递，并以 `context_management` 快照进 roster；当前只作为能力声明供后续人工或自动化流程消费，daemon 不自动执行清空/压缩。
 
+### 8.4 P3 上下文控制面设计（未实现）
+
+P3 的目标是把 P2 capability 变成人可显式触发的安全操作，而不是让 daemon 自动清理。所有会清空或压缩成员上下文的操作都属于高危操作，默认需要人显式确认；成员不得替人授权。
+
+建议命令分层：
+
+1. `crew context <handle>`：只读。第一阶段只输出 runtime capability、已知探测方式、roster 快照和 handoff/artifacts 路径；不在 agent 输入框自动敲 `/context`，避免干扰 composer。后续若支持 capture 解析，必须先按 runtime 验证 pi header/devin footer 格式。
+2. `crew handoff <handle>`：半自动。向成员发送一条 crew 消息，要求其按角色提示更新 report/plan 和 `context-handoff.md`；不假设写入完成，必须以成员 `crew msg post --report` 或 artifact 内容为人审依据。
+3. `crew clear <handle>`：高危。仅在成员明确 idle/done、无未读积压、无 leftover、当前轮次已验收或冻结、`context-handoff.md` 存在且包含下一步后允许；默认要求 `--yes`，Planner 还必须额外 `--planner` 或交互确认。执行时按 roster capability 输入 clear command，先 capture 补全确认，再 enter，最后 capture 验证 success 标志；任一条件不满足就拒绝。
+4. `crew compact <handle>`：高危但低于 clear。同样要求 handoff 先落盘和显式确认；compact 成功标志目前未实测，P3 不实现自动执行。
+
+daemon 在 P3 仍不自动执行 clear/compact。它可以后续做只读提醒，例如成员长期高上下文且无 handoff 时在 console 标黄，但不能替人按确认。
+
 ## 9. console（TUI）
 
 ### 9.1 布局（以原型为准）
