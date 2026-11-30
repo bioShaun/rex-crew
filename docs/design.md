@@ -257,6 +257,17 @@ crew roster                         # 查看成员与状态
 
 `needs_you`（有未回答的 question，或有成员 Rex 状态为 `needs_you`/在等审批）> `failed`（成员进程异常退出）> `working`（有成员 busy 或有未读积压）> `settled`（全员明确 `idle`/`done` 满 30 s，且无未读、无待答问题）> `ended`（没有成员在运行）。left 成员（以 `member_left` 为准）不参与当前 mission 聚合；`ended` 只表示没有在册成员在运行，不保证已 left 成员的 block 已关闭；尤其非退出证据的 transient runtime `failed` 不得阻止 all-left `ended`。daemon 在状态变化时写 `mission_state`，console 在标题栏显示；console 尚未读到任何 `mission_state` 时显示 `STARTING`。
 
+### 8.3 runtime 上下文管理能力探针（2026-11-30）
+
+P1 真机探针只验证界面命令与显示格式，不做自动清理实现；探针 session 已清理。结论：上下文管理是 runtime-specific，不能假设统一 `/clear`。
+
+| runtime | 上下文占比可见性 | 清空/新会话 | 压缩 | 实测备注 |
+|---|---|---|---|---|
+| pi 1.7.0 | 顶栏直接显示 `[░░░░░░░░░░░░] 0.0% · 0/272k` | `/new`（补全文案：Start a new session）；`/clear` 无对应补全 | `/compact`（Manually compact the session context） | `/new` 后显示 `✓ New session started` 且占比归零。直接 Rex 探针环境未继承 tcuni API key，未测非零模型轮次；但 0% 格式已可见 |
+| devin 3000.15.14 | 首轮后底部状态行显示 `Context: 18k / 262k tokens (7%)`；`/context` 输出总计 `18.0k/262k   7%` | `/clear`（Clear conversation history）；`/new` 无补全 | `/compact`（Force conversation compaction） | `/clear` 后显示 `✓ New session`，底部 Context 指示消失。首次 `/context` 在未发消息前显示 `No context usage available yet. Send a message first.` |
+
+补充观察：devin 中紧贴输入发送 enter 可能留在 composer，补发 enter 后成功提交；这与 `SUBMIT_DELAY=300ms` 的经验一致。后续若要自动清理/压缩，必须先按 runtime 配置明确命令、补全确认文案和成功标志，不能以 `/clear` 作为通用协议。
+
 ## 9. console（TUI）
 
 ### 9.1 布局（以原型为准）
