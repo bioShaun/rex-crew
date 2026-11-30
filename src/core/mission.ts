@@ -451,6 +451,7 @@ export async function startMission(
         window_id: blockRes.windowId || '',
         joined_seq: joinedEvent.seq,
         composer_rows: m.composerRows,
+        context_management: m.contextManagement,
       });
     }
 
@@ -1186,6 +1187,7 @@ export async function addRoleToMission(
     window_id: runResult.windowId || '',
     joined_seq: joinedEv.seq,
     composer_rows: resolved.composerRows,
+    context_management: resolved.contextManagement,
   };
   rosterData.members = rosterData.members || [];
   rosterData.members.push(newMemberRecord);

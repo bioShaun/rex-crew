@@ -1,8 +1,21 @@
 [pi]
 command = "pi"
+clear_command = "/new"
+clear_confirm = "Start a new session"
+clear_success = "New session started"
+compact_command = "/compact"
+compact_confirm = "Manually compact the session context"
+context_probe = "header"
 
 [devin]
 command = "devin"
+clear_command = "/clear"
+clear_confirm = "Clear conversation history"
+clear_success = "New session"
+compact_command = "/compact"
+compact_confirm = "Force conversation compaction"
+context_command = "/context"
+context_probe = "footer-or-command"
 
 [claude]
 command = "claude"

@@ -268,6 +268,8 @@ P1 真机探针只验证界面命令与显示格式，不做自动清理实现�
 
 补充观察：devin 中紧贴输入发送 enter 可能留在 composer，补发 enter 后成功提交；这与 `SUBMIT_DELAY=300ms` 的经验一致。后续若要自动清理/压缩，必须先按 runtime 配置明确命令、补全确认文案和成功标志，不能以 `/clear` 作为通用协议。
 
+P2 已把上述能力声明进 `runtimes.toml`：`clear_command`、`clear_confirm`、`clear_success`、`compact_command`、`compact_confirm`、`context_command`、`context_probe`。这些字段经 `ResolvedMember.contextManagement` 类型化传递，并以 `context_management` 快照进 roster；当前只作为能力声明供后续人工或自动化流程消费，daemon 不自动执行清空/压缩。
+
 ## 9. console（TUI）
 
 ### 9.1 布局（以原型为准）

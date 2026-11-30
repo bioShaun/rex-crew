@@ -33,9 +33,26 @@ export interface CrewConfig {
   sourceDir?: string;
 }
 
+export interface RuntimeContextManagement {
+  clear_command?: string;
+  clear_confirm?: string;
+  clear_success?: string;
+  compact_command?: string;
+  compact_confirm?: string;
+  context_command?: string;
+  context_probe?: string;
+}
+
 export interface RuntimeConfig {
   command: string;
   composer_rows?: number;
+  clear_command?: string;
+  clear_confirm?: string;
+  clear_success?: string;
+  compact_command?: string;
+  compact_confirm?: string;
+  context_command?: string;
+  context_probe?: string;
   [key: string]: any;
 }
 
@@ -50,6 +67,7 @@ export interface ResolvedMember {
   promptContent: string;
   conventionsContent: string;
   composerRows?: number;
+  contextManagement?: RuntimeContextManagement;
 }
 
 export interface ResolvedCrew {
@@ -305,6 +323,19 @@ export function resolveRoleMember(
 
   const args = options.args !== undefined ? options.args : (role.args || []);
 
+  const contextManagement: RuntimeContextManagement = {};
+  for (const key of [
+    'clear_command',
+    'clear_confirm',
+    'clear_success',
+    'compact_command',
+    'compact_confirm',
+    'context_command',
+    'context_probe',
+  ] as const) {
+    if (typeof runtime[key] === 'string') contextManagement[key] = runtime[key];
+  }
+
   return {
     handle,
     role: role.name,
@@ -314,6 +345,7 @@ export function resolveRoleMember(
     promptContent: role.promptContent || '',
     conventionsContent: options.conventionsContent || '',
     composerRows: runtime.composer_rows,
+    contextManagement,
   };
 }
 
