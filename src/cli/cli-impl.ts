@@ -1200,8 +1200,13 @@ Options:
     if (asJson) {
       console.log(JSON.stringify(missions, null, 2));
     } else {
+      const showCwd = new Set(missions.map((m) => path.resolve(m.cwd || process.cwd()))).size > 1;
       for (const m of missions) {
-        console.log(`${m.id.padEnd(28)} ${m.status.padEnd(8)} ${m.title}`);
+        const suffix = showCwd && m.cwd ? ` — ${m.cwd}` : '';
+        console.log(`${m.id.padEnd(28)} ${m.status.padEnd(8)} ${m.title}${suffix}`);
+      }
+      if (missions.length === 0) {
+        console.log(`No missions found. Active missions are discovered through Rex; local history is read from ${path.join(process.cwd(), '.crew')}.`);
       }
     }
     if (rexProbeFailed) {

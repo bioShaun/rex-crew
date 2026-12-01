@@ -335,6 +335,8 @@ daemon 在 P3 仍不自动执行 clear/compact。它可以后续做只读提醒�
 crew [--crew <name>] [--title <t>] [--goal <text> | --goal-file <p>] [--cwd <dir>] [--new] [--json]
 crew start --crew <name> --title <t> (--goal-file <p> | --goal <text>) [--cwd <dir>] [--json]
 crew ls | show <id> [--json] | stop <id> | attach <id> | feed [<id>]
+
+`crew ls` 合并两类信息：当前 `CREW_HOME` 下的本地 mission 历史，以及通过 active Rex `crew-*` session 反推出的 active mission。后一类按 session label 得到 mission id，并优先从 `crewd` block 的进程 cwd 读取 `<cwd>/.crew/missions/<id>/mission.json`；读不到完整元数据时也至少列出 active session，避免“mission 开着但 ls 空白”。它不扫描全磁盘，因此其他 cwd 下已经 ended 且从未在当前 `CREW_HOME` 出现过的历史 mission 不可被发现。
 crew check <name>
 crew add-role <role> [--mission <id>] | remove-role <handle> [--mission <id>]   # 仅 human；remove-role 契约见下
 crew msg post | read | (同 §6)          # 在 mission 外使用需 --mission <id>；人默认以 human 身份发送

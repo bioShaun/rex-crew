@@ -495,6 +495,65 @@ export interface MissionSummary {
   status: 'active' | 'ended' | 'unknown';
 }
 
+
+function processCwd(info: any): string | undefined {
+  const cwd = info?.child?.cwd || info?.foreground?.cwd;
+  return typeof cwd === 'string' && cwd ? cwd : undefined;
+}
+
+async function discoverActiveMissionFromSession(
+  rex: RexAdapter,
+  session: { sessionId: string; label: string }
+): Promise<MissionSummary | undefined> {
+  if (!session.label.startsWith('crew-')) return undefined;
+  const id = session.label.slice('crew-'.length);
+  if (!id) return undefined;
+
+  try {
+    const inspect = await rex.inspectSession(session.sessionId);
+    const blocks = inspect.windows.flatMap((w) => w.blocks || []);
+    const crewd = blocks.find((b) => b.label === 'crewd');
+    if (!crewd) return undefined;
+    const ordered = [crewd, ...blocks.filter((b) => b.blockId !== crewd.blockId)];
+
+    let firstCwd: string | undefined;
+    for (const block of ordered) {
+      try {
+        const proc = await rex.callBlock(session.sessionId, block.blockId, 'process');
+        const blockCwd = processCwd(proc);
+        if (!blockCwd) continue;
+        firstCwd ||= blockCwd;
+        const missionJsonPath = path.join(blockCwd, '.crew', 'missions', id, 'mission.json');
+        if (!fs.existsSync(missionJsonPath)) continue;
+        const data = JSON.parse(fs.readFileSync(missionJsonPath, 'utf-8'));
+        return {
+          id,
+          title: data.title || id,
+          cwd: data.cwd || blockCwd,
+          crew: data.crew?.name || '',
+          createdAt: data.created_at || '',
+          rexSessionId: data.rex_session_id || session.sessionId,
+          status: 'active',
+        };
+      } catch {
+        // Try the next block; process inspection is best-effort discovery.
+      }
+    }
+
+    return {
+      id,
+      title: id,
+      cwd: firstCwd || '',
+      crew: '',
+      createdAt: '',
+      rexSessionId: session.sessionId,
+      status: 'active',
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function listMissions(options?: {
   crewHome?: string;
   cwd?: string;
@@ -507,24 +566,21 @@ export async function listMissions(options?: {
   const missionsDir = path.join(crewHome, 'missions');
 
   let activeSessions: { ids: Set<string>; labels: Set<string> } | undefined;
+  let rexSessions: Array<{ sessionId: string; label: string }> | undefined;
   if (options?.rex) {
     try {
-      const list = await options.rex.listSessions();
+      rexSessions = await options.rex.listSessions();
       activeSessions = {
-        ids: new Set(list.map((s) => s.sessionId)),
-        labels: new Set(list.map((s) => s.label)),
+        ids: new Set(rexSessions.map((s) => s.sessionId)),
+        labels: new Set(rexSessions.map((s) => s.label)),
       };
     } catch (err) {
       options?.onRexError?.(err);
     }
   }
 
-  if (!fs.existsSync(missionsDir)) {
-    return [];
-  }
-
-  const entries = fs.readdirSync(missionsDir).sort().reverse();
   const result: MissionSummary[] = [];
+  const entries = fs.existsSync(missionsDir) ? fs.readdirSync(missionsDir).sort().reverse() : [];
 
   for (const id of entries) {
     const mDir = path.join(missionsDir, id);
@@ -552,6 +608,19 @@ export async function listMissions(options?: {
         status,
       });
     } catch {}
+  }
+
+  if (options?.rex && rexSessions) {
+    for (const session of rexSessions) {
+      const discovered = await discoverActiveMissionFromSession(options.rex, session);
+      if (!discovered) continue;
+      const duplicate = result.some((m) => {
+        if (m.rexSessionId && m.rexSessionId === discovered.rexSessionId) return true;
+        return m.id === discovered.id && discovered.cwd && path.resolve(m.cwd) === path.resolve(discovered.cwd);
+      });
+      if (!duplicate) result.push(discovered);
+    }
+    result.sort((a, b) => b.id.localeCompare(a.id));
   }
 
   return result;

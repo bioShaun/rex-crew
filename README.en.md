@@ -74,7 +74,7 @@ A default `pair` mission normally has four Rex windows: `console`, `crewd`, `pla
 For the human operator:
 
 ```bash
-crew ls                          # List local missions
+crew ls                          # List local history and all active missions
 crew show <id>                   # Show mission status and warnings
 crew feed <id> --follow          # Follow the event feed
 crew attach <id>                 # Focus the existing console block

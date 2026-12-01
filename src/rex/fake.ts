@@ -105,7 +105,11 @@ export class FakeRexAdapter implements RexAdapter {
       blockId,
       label: options.window || 'shell',
       windowId,
-      processInfo: { last_exit: null },
+      processInfo: {
+        last_exit: null,
+        child: { cwd: options.cwd },
+        foreground: { cwd: options.cwd },
+      },
     };
 
     const win: FakeWindow = {
@@ -148,7 +152,11 @@ export class FakeRexAdapter implements RexAdapter {
       blockId,
       label: options.label || 'shell',
       windowId,
-      processInfo: { last_exit: null },
+      processInfo: {
+        last_exit: null,
+        child: { cwd: options.cwd },
+        foreground: { cwd: options.cwd },
+      },
     };
 
     const win: FakeWindow = {

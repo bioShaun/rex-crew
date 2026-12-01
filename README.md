@@ -74,7 +74,7 @@ crew --title "示例任务" --goal "请规划并实现一个小改动"
 人常用：
 
 ```bash
-crew ls                          # 列出本地 mission
+crew ls                          # 列出本地历史和所有 active mission
 crew show <id>                   # 查看 mission 状态与警告
 crew feed <id> --follow          # 跟随事件流
 crew attach <id>                 # focus 已有 console block
